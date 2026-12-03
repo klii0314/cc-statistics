@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { parsePricing } from '../hooks/pricing'
-import { addUsage, legacyTable, mergeTables, priceUsage, readCounts, readTable, totalsOf } from '../hooks/usage'
+import { addUsage, estimateTokens, legacyTable, mergeTables, priceUsage, readCounts, readTable, totalsOf } from '../hooks/usage'
 
 const COUNTS = {
   input_tokens: 100,
@@ -98,6 +98,13 @@ test('an older save\'s totals fold into the saved model\'s row', () => {
   expect(table['claude-sonnet-5-5']?.input_tokens).toBe(150)
   expect(table['claude-sonnet-5-5']?.cache_creation_input_tokens).toBe(0)
   expect(totals).toEqual({ input: 1_150, cached: 1_000, output: 200 })
+})
+
+test('the live estimate weights CJK near a token a character', () => {
+  expect(estimateTokens('abcd')).toBe(1)
+  expect(estimateTokens('你好世界')).toBe(4)
+  expect(estimateTokens('你好 abcd')).toBe(3.25)
+  expect(estimateTokens('')).toBe(0)
 })
 
 test('a stored table reads back row by row, a malformed row left out', () => {

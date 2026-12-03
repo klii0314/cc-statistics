@@ -27,7 +27,7 @@ The `☰` button on the left opens a panel with four rows.
 
 **Readings** — six switches (`✓ ttft`, `· tps`, …). A hidden reading draws nothing at all. The choice is global: every session reads it back within a few seconds of a change.
 
-**Currency and model** — `$` or `¥` sets the symbol on `turn` and `session` immediately, and the unit of the rate fields beside it. The name after them is the model that last answered; its rates are edited for that model.
+**Currency and model** — `$` or `¥` sets the symbol on `turn` and `session` immediately, and the unit of the rate fields beside it. With `¥`, an `fx` field (yuan per US dollar, default 7.2) converts the engine's ledger figures; custom rates are already typed in the chosen currency and pass through. The name after them is the model that last answered; its rates are edited for that model. `reset rates` drops every rate typed in the band, so `pricing.json` or the engine's ledger prices again.
 
 **Rates** — four fields (`input`, `output`, `cacheRead`, `cacheWrite`), in the chosen currency per million tokens. Type a value and press Enter to save it.
 
@@ -75,7 +75,7 @@ The `update` button decides in two ways: a folder install compares the folder's 
 
 ## Pricing
 
-**Default** — `turn` and `session` come from the engine's `/cost` ledger: the list price per model, cache reads and writes included. The ledger is US dollars, so selecting `¥` with no rates of your own only changes the symbol.
+**Default** — `turn` and `session` come from the engine's `/cost` ledger: the list price per model, cache reads and writes included. The ledger is US dollars; with `¥` and no rates of your own, the figures are converted at the menu's `fx` rate.
 
 **Rates from the menu** — the four fields described above: they take over for that model, and every figure is then computed from the tokens counted.
 
@@ -99,13 +99,13 @@ The `update` button decides in two ways: a folder install compares the folder's 
 
 ## Persistence and scope
 
-`tokens`, `cache` and the custom cost are the plugin's own counts: they begin when the plugin first sees a response, so earlier turns are not backfilled (cost is unaffected — that is the engine's ledger). They are mirrored into `$.store` under the conversation's working directory and first user message, so a restart, a resume or a worker respawn reads them back; a new conversation starts at zero, and `/clear` deletes the saved entry. The model shown in the menu is saved with them.
+`tokens`, `cache` and the custom cost are the plugin's own counts: they begin when the plugin first sees a response, so earlier turns are not backfilled (cost is unaffected — that is the engine's ledger). They are mirrored into `$.store` under the conversation's working directory and first user message, so a restart, a resume or a worker respawn reads them back; a new conversation starts at zero, and `/clear` deletes the saved entry. The model shown in the menu is saved with them. An entry untouched for 30 days is pruned at the next session start.
 
 `session` cost comes from the engine and resets with the session.
 
 ## Where it draws
 
-The band is drawn by Claude Code directly above the message box, on the desktop, terminal and mobile surfaces. There is no plugin slot at the very top of the window. Narrower than 88 columns, the two costs move to a second line.
+The band is drawn by Claude Code directly above the message box, on the desktop, terminal and mobile surfaces. There is no plugin slot at the very top of the window. When the shown readings do not fit the width, the two costs move to a second line.
 
 ## Development
 

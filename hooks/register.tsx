@@ -5,7 +5,7 @@ import type { Fields, Reading, StoredPricing, Tokens } from '../types'
 import { ALL_FIELDS, readFields, sameFields } from './fields'
 import { hasRates, parsePricing, ratesFor, readRates } from './pricing'
 import type { Pricing, Rates } from './pricing'
-import { addUsage, legacyTable, mergeTables, priceUsage, readTable, totalsOf } from './usage'
+import { addUsage, estimateTokens, legacyTable, mergeTables, priceUsage, readTable, totalsOf } from './usage'
 import { isNewer, pluginJsonUrl, repoOf } from './versions'
 
 const ZERO_RATES: Rates = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
@@ -26,6 +26,7 @@ const EMPTY: Reading = {
   rates: null,
   model: null,
   currency: 'usd',
+  exchangeRate: 7.2,
   drafts: {},
 }
 
@@ -33,17 +34,14 @@ const EMPTY: Reading = {
 const reading = atom(
   { plugin: 'cc-statistics', key: 'reading' } as const,
   EMPTY,
-  { shape: 'reading-11' },
+  { shape: 'reading-12' },
 )
 
 // How often the row refreshes while a response streams (in chunks, so no
-// clock read rides along with every piece), and the rough characters a token
-// spans for the live estimate that the stop chunk's count replaces.
+// clock read rides along with every piece). The live estimate weights each
+// character by the script it belongs to (usage.ts); the stop chunk's counted
+// tokens replace it.
 const LIVE_EVERY = 32
-const CHARS_PER_TOKEN = 4
-
-// Columns the whole row takes; narrower, the costs move to a second line.
-const WIDE_COLUMNS = 88
 
 function seconds(ms: number): string {
   return `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)}s`
@@ -106,7 +104,7 @@ async function loadPricing($: EngineInterface): Promise<Pricing | null> {
 // what version sits there: `folderVersion` newer than `version` is a version
 // waiting to be taken. The check runs behind a draw, throttled, and never per
 // piece of the stream.
-const CHECK_EVERY_MS = 5 * 60_000
+const CHECK_EVERY_MS = 15 * 60_000
 let lastCheckAt = 0
 let isChecking = false
 
@@ -311,7 +309,8 @@ async function persistReading($: EngineInterface): Promise<void> {
 
   try {
     const row = await read($, reading)
-    await $.store.set(key, { usage: row.usage, customUsd: row.customUsd, model: row.model })
+    const savedAt = await $.clock.now()
+    await $.store.set(key, { usage: row.usage, customUsd: row.customUsd, model: row.model, savedAt })
   } catch {
     // A refused write costs the next restart, never the row on screen.
   }
@@ -548,6 +547,59 @@ async function saveCurrency($: EngineInterface, currency: 'usd' | 'cny'): Promis
   }
 }
 
+// ---- the yuan-per-dollar the ledger's figures are shown at ----------------
+const FX_KEY = 'exchangeRate'
+const DEFAULT_FX = 7.2
+
+async function savedExchangeRate($: EngineInterface): Promise<number | null> {
+  try {
+    const raw = await $.store.get(FX_KEY)
+
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : null
+  } catch {
+    return null
+  }
+}
+
+async function saveExchangeRate($: EngineInterface, rate: number): Promise<void> {
+  try {
+    await $.store.set(FX_KEY, rate)
+  } catch {
+    // A refused write leaves the other sessions as they were.
+  }
+}
+
+// ---- pruning the archive --------------------------------------------------
+// A conversation's entry is kept while it may still be resumed; one untouched
+// for a month is dropped, so abandoned chats do not pile up forever.
+const ENTRY_TTL_MS = 30 * 24 * 60 * 60_000
+
+async function pruneEntries($: EngineInterface): Promise<void> {
+  try {
+    const now = await $.clock.now()
+
+    for (const key of await $.store.keys()) {
+      if (!key.startsWith('reading:')) {
+        continue
+      }
+
+      const saved = await $.store.get(key)
+
+      if (saved === null || typeof saved !== 'object') {
+        continue
+      }
+
+      const at = (saved as { savedAt?: unknown }).savedAt
+
+      if (typeof at === 'number' && now - at > ENTRY_TTL_MS) {
+        await $.store.delete(key)
+      }
+    }
+  } catch {
+    // A store that cannot be walked keeps its entries; nothing on screen changes.
+  }
+}
+
 function withRates(pricing: Pricing | null, stored: StoredPricing | null): Pricing | null {
   if (stored === null) {
     return pricing
@@ -619,6 +671,12 @@ export const register: Register = on => {
       await update($, reading, row => ({ ...row, currency: sharedCurrency }))
     }
 
+    const sharedFx = await savedExchangeRate($)
+
+    if (sharedFx !== null) {
+      await update($, reading, row => (row.exchangeRate === sharedFx ? row : { ...row, exchangeRate: sharedFx }))
+    }
+
     $.clock.every(FIELD_SYNC_MS, async () => {
       const saved = await savedFields($)
 
@@ -634,10 +692,17 @@ export const register: Register = on => {
       if (currency !== null) {
         await update($, reading, row => (row.currency === currency ? row : { ...row, currency }))
       }
+
+      const fx = await savedExchangeRate($)
+
+      if (fx !== null) {
+        await update($, reading, row => (row.exchangeRate === fx ? row : { ...row, exchangeRate: fx }))
+      }
     })
 
     // Ask behind the turn, not inside it: the answer lands in the row.
     void checkUpdate($)
+    void pruneEntries($)
 
     return result
   })
@@ -735,7 +800,7 @@ export const register: Register = on => {
 
     const sentAt = await $.clock.now()
     let firstAt: number | null = null
-    let chars = 0
+    let estimated = 0
     let chunks = 0
     let settled = false
 
@@ -747,9 +812,9 @@ export const register: Register = on => {
         || chunk.kind === 'input'
 
       if (chunk.kind === 'text' || chunk.kind === 'thinking') {
-        chars += chunk.text.length
+        estimated += estimateTokens(chunk.text)
       } else if (chunk.kind === 'input') {
-        chars += chunk.json.length
+        estimated += estimateTokens(chunk.json)
       }
 
       if (isOutput) {
@@ -760,12 +825,12 @@ export const register: Register = on => {
           const ttftMs = firstAt - sentAt
           await update($, reading, row => ({ ...row, ttftMs, isStreaming: true }))
         } else if (chunks % LIVE_EVERY === 0) {
-          // A live estimate: characters over the stream's elapsed time, which
-          // the stop chunk's counted tokens replace.
+          // A live estimate: weighted characters over the stream's elapsed
+          // time, which the stop chunk's counted tokens replace.
           const elapsedMs = (await $.clock.now()) - firstAt
 
           if (elapsedMs >= 400) {
-            const tps = chars / CHARS_PER_TOKEN / (elapsedMs / 1000)
+            const tps = estimated / (elapsedMs / 1000)
             await update($, reading, row => ({ ...row, tps, isStreaming: true }))
           }
         }
@@ -937,12 +1002,13 @@ export const register: Register = on => {
     const moved = totals.input + totals.output
     const tokens = moved > 0 ? count(moved) : '—'
     const cache = percent(totals.cached, totals.input)
-    // The switch redraws the row at once: the symbol follows it, whichever
-    // table priced the numbers. The engine's ledger is in dollars, so with no
-    // custom rates the yuan mark sits on a dollar amount.
+    // The switch redraws the row at once. The engine's ledger counts dollars,
+    // so under ¥ its figures are converted at the menu's exchange rate; custom
+    // rates were typed in the chosen currency already and pass through.
     const symbol = row.currency === 'cny' ? '¥' : '$'
-    const turn = row.turnUsd !== null ? money(row.turnUsd, symbol) : '—'
-    const session = row.sessionUsd !== null ? money(row.sessionUsd, symbol) : '—'
+    const fx = row.currency === 'cny' && row.pricedBy === 'ledger' ? row.exchangeRate : 1
+    const turn = row.turnUsd !== null ? money(row.turnUsd * fx, symbol) : '—'
+    const session = row.sessionUsd !== null ? money(row.sessionUsd * fx, symbol) : '—'
 
     // The band's one action: pull the installed plugin's next version, then
     // say how it lands. A folder install reads its folder, so this is mostly
@@ -970,10 +1036,10 @@ export const register: Register = on => {
         }
 
         $.ui.toast(result.exitCode === 0
-          ? `${line ?? '已更新'}；运行 /reload-plugins 生效`
-          : `更新失败：${line ?? `exit ${result.exitCode}`}`)
+          ? `${line ?? 'Updated'} — run /reload-plugins to apply`
+          : `Update failed: ${line ?? `exit ${result.exitCode}`}`)
       } catch (error) {
-        $.ui.toast(`无法运行 claude：${error instanceof Error ? error.message : String(error)}`)
+        $.ui.toast(`Cannot run claude: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
 
@@ -1009,7 +1075,7 @@ export const register: Register = on => {
       const value = Number(trimmed)
 
       if (trimmed === '' || !Number.isFinite(value) || value < 0) {
-        $.ui.toast('费率要填非负数字（美元 / 百万 token）')
+        $.ui.toast('Enter a non-negative number (per 1M tokens, in the chosen currency)')
 
         return
       }
@@ -1020,7 +1086,7 @@ export const register: Register = on => {
       const model = row0.model
 
       if (model === null) {
-        $.ui.toast('还不知道当前模型，先发一条消息')
+        $.ui.toast('No model yet — send a message first')
 
         return
       }
@@ -1072,6 +1138,72 @@ export const register: Register = on => {
       void saveCurrency($, value)
     }
 
+    const setFxDraft = async (text: string): Promise<void> => {
+      await update($, reading, row => ({ ...row, drafts: { ...row.drafts, fx: text } }))
+    }
+
+    const submitFx = async (text: string): Promise<void> => {
+      const trimmed = text.trim()
+      const value = Number(trimmed)
+
+      if (trimmed === '' || !Number.isFinite(value) || value <= 0) {
+        $.ui.toast('Enter a positive number for the exchange rate')
+
+        return
+      }
+
+      await update($, reading, row => {
+        const drafts = { ...row.drafts }
+        delete drafts.fx
+
+        return { ...row, exchangeRate: value, drafts }
+      })
+      void saveExchangeRate($, value)
+    }
+
+    // Drop every rate typed in the band: pricing.json takes over again, or the
+    // engine's ledger when the file has none. The other sessions follow from
+    // the store on their own clock.
+    const resetRates = async (): Promise<void> => {
+      try {
+        await $.store.delete(RATES_KEY)
+      } catch {
+        // A store that refuses still leaves this session's row reverted.
+      }
+
+      pricing = filePricing
+      const active = pricing
+      await update($, reading, row => ({ ...row, rates: null, drafts: {} }))
+
+      if (active !== null && hasRates(active)) {
+        await update($, reading, row => {
+          const sessionUsd = priceUsage(row.usage, active)
+
+          return {
+            ...row,
+            pricedBy: 'custom' as const,
+            customUsd: sessionUsd,
+            sessionUsd,
+            turnUsd: priceUsage(row.turnUsage, active),
+          }
+        })
+      } else {
+        const usage = await $.session.usage()
+        const multiplier = active !== null ? active.multiplier : 1
+        const engineUsd = usage.cost?.usd ?? null
+
+        await update($, reading, row => ({
+          ...row,
+          customUsd: 0,
+          sessionUsd: engineUsd !== null ? engineUsd * multiplier : row.sessionUsd,
+          turnUsd: null,
+          pricedBy: (multiplier !== 1 ? 'custom' : 'ledger') as Reading['pricedBy'],
+        }))
+      }
+
+      void persistReading($)
+    }
+
     // The field shows the rate in force for this model: its own row, else the
     // fallback the costs are being priced at.
     const inForce = (row.model === null ? undefined : row.rates?.models?.[row.model])
@@ -1114,6 +1246,18 @@ export const register: Register = on => {
           <Text dimColor>
             {`${row.model === null ? '—' : (row.model.length > 24 ? `${row.model.slice(0, 23)}…` : row.model)} · / 1M tokens`}
           </Text>
+          {row.currency === 'cny' ? <Text dimColor>fx</Text> : <Text> </Text>}
+          {row.currency === 'cny'
+            ? (
+              <Input
+                key="fx"
+                value={row.drafts.fx ?? String(row.exchangeRate)}
+                onInput={value => setFxDraft(value)}
+                onSubmit={value => submitFx(value)}
+              />
+            )
+            : <Text> </Text>}
+          <Button key="reset-rates" label="reset rates" onPress={() => void resetRates()} />
         </Box>
         <Box gap="xs" paddingX={1}>
           <Box width={12}><Text dimColor>input</Text></Box>
@@ -1174,7 +1318,19 @@ export const register: Register = on => {
       </Box>
     )
 
-    if (e.props.bodyColumns >= WIDE_COLUMNS) {
+    // Roughly the columns the wide row takes: each shown label and value, the
+    // menu button, spacing and padding. Narrower, the costs move to line two.
+    const shown: Array<[boolean, string, string]> = [
+      [f.ttft, 'TTFT ', ttft],
+      [f.tps, '   TPS ', tps],
+      [f.tokens, '   tokens ', tokens],
+      [f.cache, '   cache ', cache],
+      [f.turn, '   turn ', turn],
+      [f.session, '   session ', session],
+    ]
+    const columns = 7 + shown.reduce((n, [visible, label, value]) => n + (visible ? label.length + value.length : 0), 0)
+
+    if (e.props.bodyColumns >= columns) {
       return row.isMenuOpen ? (
         <Box flexDirection="column" gap="sm">
           {line}

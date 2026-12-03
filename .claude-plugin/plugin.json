@@ -1,6 +1,9 @@
 {
   "name": "cc-statistics",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Shows TTFT, tokens per second, token totals, cache hit rate and cost in the band above the prompt, priced by the engine or by your own rates",
-  "types": "./types/index.d.ts"
+  "author": { "name": "klii0314" },
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "network": { "hosts": ["raw.githubusercontent.com"] }
 }

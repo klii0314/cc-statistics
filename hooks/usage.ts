@@ -111,6 +111,21 @@ export function priceUsage(table: UsageTable, pricing: Pricing): number {
   return usd
 }
 
+// CJK scripts run near one token per character; other text near four
+// characters per token. The live estimate weights each character accordingly.
+const CJK = /[⺀-鿿豈-﫿぀-ヿ가-힯＀-￯]/
+
+/** A rough token count of streamed text, for the live TPS estimate. */
+export function estimateTokens(text: string): number {
+  let tokens = 0
+
+  for (const ch of text) {
+    tokens += CJK.test(ch) ? 1 : 0.25
+  }
+
+  return tokens
+}
+
 /**
  * An older save's three totals, folded into one model's row: the cache-written
  * part was not kept then, so it rides the input rate.

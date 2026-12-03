@@ -48,14 +48,22 @@ export type Reading = {
    */
   currency: 'usd' | 'cny'
   /**
+   * Yuan per US dollar: the ledger's dollar figures are multiplied by it when
+   * `¥` is chosen and no own rates price them. Unused for custom rates, which
+   * are already typed in the chosen currency.
+   */
+  exchangeRate: number
+  /**
    * What has been typed into a rate field but not saved yet, by field: the
-   * field keeps it through the redraws a streaming turn brings.
+   * field keeps it through the redraws a streaming turn brings. `fx` is the
+   * exchange-rate field's draft.
    */
   drafts: {
     input?: string
     output?: string
     cacheRead?: string
     cacheWrite?: string
+    fx?: string
   }
 }
 

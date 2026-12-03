@@ -1,0 +1,267 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
+import type { On, SessionUsage } from 'claude-code'
+
+// The ledger figures the mocks answer with; only `cost` is read by the plugin.
+const USAGE = { startedAt: 0, context: {}, rateLimits: [], cost: { usd: 0 } } as unknown as SessionUsage
+
+// The rates every test prices at: opus input 5, sonnet input 3 per million.
+const RATES = {
+  models: {
+    opus: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+    sonnet: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+  },
+}
+
+const BAND = {
+  plugin: 'cc-statistics',
+  component: 'AbovePrompt',
+  props: {
+    hasSurvey: false,
+    isCollapsed: false,
+    isWorking: false,
+    maxRows: 8,
+    bodyColumns: 100,
+    scroll: { offset: 0, bodyRows: 8 },
+    view: {},
+  },
+} as const
+
+// The module's own key hash, so a test can seed the entry a conversation
+// will read back.
+function hashText(text: string): string {
+  let hash = 2166136261
+
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+
+  return (hash >>> 0).toString(16)
+}
+
+function counts(model: string, input: number, output = 0) {
+  return {
+    model,
+    input_tokens: input,
+    output_tokens: output,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+  }
+}
+
+// The store beneath the plugin: a map in memory, and the keys written and
+// deleted, so a test can watch which conversation an entry lands under.
+function memoryStore(on: On, entries: Record<string, unknown> = {}) {
+  const map = new Map<string, unknown>(Object.entries(entries))
+  const sets: string[] = []
+  const deletes: string[] = []
+
+  on('store.get', (_$, e) => ({ value: map.get(e.key) ?? null }))
+  on('store.set', (_$, e) => {
+    map.set(e.key, e.value)
+    sets.push(e.key)
+
+    return { value: undefined }
+  })
+  on('store.delete', (_$, e) => {
+    map.delete(e.key)
+    deletes.push(e.key)
+
+    return { value: undefined }
+  })
+  on('store.keys', () => ({ value: [...map.keys()] }))
+
+  return { sets, deletes }
+}
+
+type WorldOptions = {
+  opener?: string
+  entries?: Record<string, unknown>
+  outputTokens?: number
+}
+
+// The world beneath the plugin: a held clock, an in-memory store holding the
+// shared rates, a one-message conversation, and a step that answers a million
+// input tokens on whichever model the request names.
+function world(on: On, options: WorldOptions = {}) {
+  const clock = mock.clock(on)
+  const log = memoryStore(on, { rates: RATES, ...options.entries })
+
+  let opener = options.opener ?? 'hello'
+  const output = options.outputTokens ?? 0
+
+  on('session.cwd', () => ({ value: '/proj' }))
+  on('session.messages', () => ({ value: [{ role: 'user', text: opener, toolUses: [] }] }))
+  on('session.usage', () => ({ value: USAGE }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_$, e) {
+    yield { kind: 'text', index: 0, text: 'ok' }
+    yield { kind: 'stop', stopReason: 'end_turn', usage: counts(e.model, 1_000_000, output) }
+
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+
+  return { clock, log, setOpener: (text: string) => { opener = text } }
+}
+
+// What the band draws after the events ran: the row reads the live atom.
+async function shown($: Engine, text: RegExp): Promise<string | undefined> {
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  const found = await ui.find({ type: 'Text', text })
+
+  await ui.unmount()
+
+  return found?.text
+}
+
+async function start($: Engine): Promise<void> {
+  await $.session.start({ cwd: '/proj', surface: 'desktop', isInteractive: true })
+}
+
+async function clear($: Engine): Promise<void> {
+  await $.session.end({ reason: 'clear', sessionId: 's', resume: { id: 's' } })
+}
+
+async function step($: Engine, turnId: string, index: number, model: string): Promise<void> {
+  for await (const chunk of $.turn.step({ turnId, index, model, messageCount: index + 1 })) {
+    void chunk
+  }
+}
+
+test('a model switch prices each model at its own rates', async ($, on) => {
+  const { clock } = world(on)
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-opus-5-5')
+  await step($, 't1', 1, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  // A million opus input at 5 plus a million sonnet input at 3 — not the
+  // whole history at the latest model's 3.
+  expect(await shown($, /\$8\.00/)).toBe('$8.00')
+  expect(await shown($, /2\.00M/)).toBe('2.00M')
+})
+
+test('/clear deletes the entry and the next chat writes its own', async ($, on) => {
+  const { clock, log, setOpener } = world(on)
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  const oldKey = log.sets.find(key => key.startsWith('reading:'))
+  expect(oldKey).toBeDefined()
+
+  await clear($)
+
+  expect(log.deletes).toContain(oldKey as string)
+  expect(await shown($, /^—$/)).toBe('—')
+
+  // The process goes on under a new conversation: its counts must land under
+  // its own key, not the ended one's.
+  setOpener('a different opener')
+  await $.turn.start({ text: 'go', turnId: 't2' })
+  await step($, 't2', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  const newKey = [...log.sets].reverse().find(key => key.startsWith('reading:'))
+  expect(newKey).toBeDefined()
+  expect(newKey).not.toBe(oldKey)
+})
+
+test('a restored total is added once and priced at its own model\'s rates', async ($, on) => {
+  const key = `reading:${hashText('/proj\nhello')}`
+  const saved = {
+    'claude-sonnet-5-5': {
+      input_tokens: 1_000_000,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+    },
+  }
+  const { clock, setOpener } = world(on, {
+    opener: 'sentinel',
+    entries: { [key]: { usage: saved, customUsd: 3, model: 'claude-sonnet-5-5', savedAt: 0 } },
+  })
+
+  // The clear resets under the sentinel opener, leaving the seeded entry.
+  await clear($)
+  setOpener('hello')
+  await start($)
+
+  expect(await shown($, /\$3\.00/)).toBe('$3.00')
+
+  // A live response on top: the stored million counts once, not twice.
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  expect(await shown($, /\$6\.00/)).toBe('$6.00')
+  expect(await shown($, /2\.00M/)).toBe('2.00M')
+})
+
+test('a resume keeps the entry and the cleared row reads it back', async ($, on) => {
+  const { clock, log } = world(on)
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  const key = log.sets.find(k => k.startsWith('reading:'))
+  expect(key).toBeDefined()
+
+  const deletesBefore = log.deletes.length
+  await $.session.end({ reason: 'resume', sessionId: 's', resume: { id: 's' } })
+
+  expect(log.deletes.length).toBe(deletesBefore)
+  expect(await shown($, /^—$/)).toBe('—')
+
+  // The session taking over names the same conversation: its first turn
+  // reads the stored counts back.
+  await $.turn.start({ text: 'go', turnId: 't2' })
+  await clock.settle()
+
+  expect(await shown($, /\$3\.00/)).toBe('$3.00')
+})
+
+test('the stream dates the first token and the stop counts the speed', async ($, on) => {
+  const clock = mock.clock(on)
+  memoryStore(on)
+
+  on('session.cwd', () => ({ value: '/proj' }))
+  on('session.messages', () => ({ value: [{ role: 'user', text: 'hello', toolUses: [] }] }))
+  on('session.usage', () => ({ value: { ...USAGE, cost: { usd: 0.5 } } }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_$, e) {
+    await clock.advance(800)
+    yield { kind: 'text', index: 0, text: 'ok' }
+    await clock.advance(1000)
+    yield { kind: 'stop', stopReason: 'end_turn', usage: counts(e.model, 100, 500) }
+
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+
+  expect(await shown($, /0\.80s/)).toBe('0.80s')
+  // 500 output tokens over the 1s between the first token and the stop.
+  expect(await shown($, /500 token\/s/)).toBe('500 token/s')
+  // No rates of its own: the engine's ledger prices the row.
+  expect(await shown($, /\$0\.50/)).toBe('$0.50')
+})

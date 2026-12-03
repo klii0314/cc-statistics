@@ -32,7 +32,7 @@ The `☰` button on the left opens a panel with four rows.
 **Rates** — four fields (`input`, `output`, `cacheRead`, `cacheWrite`), in the chosen currency per million tokens. Type a value and press Enter to save it.
 
 - The fields show the rate in force, and keep a half-typed value through the redraws a streaming turn brings.
-- Saving reprices `turn` and `session` at once from the tokens already counted (exact for a one-model session; a session that used several models is estimated at the current model's rates; the cache-written part of a prompt is priced at the input rate, since only the total is kept).
+- Saving reprices `turn` and `session` at once from the tokens already counted: each model's tokens at that model's own rates, cache writes at `cacheWrite`.
 - A rate is bound to the model shown. Pricing matches each response's `usage.model`: the exact id first, then the longest key the id contains (`sonnet` in `claude-sonnet-5-5-20260101`), then the fallback row.
 - Rates, like the switches, live in the plugin's `$.store` and are shared across sessions.
 
@@ -99,7 +99,7 @@ The `update` button decides in two ways: a folder install compares the folder's 
 
 ## Persistence and scope
 
-`tokens`, `cache` and the custom cost are the plugin's own counts: they begin when the plugin first sees a response, so earlier turns are not backfilled (cost is unaffected — that is the engine's ledger). They are mirrored into `$.store` under the conversation's first user message, so a restart, a resume or a worker respawn reads them back; a new conversation starts at zero, and `/clear` deletes the saved entry. The model shown in the menu is saved with them.
+`tokens`, `cache` and the custom cost are the plugin's own counts: they begin when the plugin first sees a response, so earlier turns are not backfilled (cost is unaffected — that is the engine's ledger). They are mirrored into `$.store` under the conversation's working directory and first user message, so a restart, a resume or a worker respawn reads them back; a new conversation starts at zero, and `/clear` deletes the saved entry. The model shown in the menu is saved with them.
 
 `session` cost comes from the engine and resets with the session.
 

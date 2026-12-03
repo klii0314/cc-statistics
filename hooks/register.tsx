@@ -1,13 +1,12 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, ModelUsage, Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
 import type { Fields, Reading, StoredPricing, Tokens } from '../types'
 import { ALL_FIELDS, readFields, sameFields } from './fields'
 import { hasRates, parsePricing, ratesFor, readRates } from './pricing'
 import type { Pricing, Rates } from './pricing'
+import { addUsage, legacyTable, mergeTables, priceUsage, readTable, totalsOf } from './usage'
 import { isNewer, pluginJsonUrl, repoOf } from './versions'
-
-const NO_TOKENS: Tokens = { input: 0, cached: 0, output: 0 }
 
 const ZERO_RATES: Rates = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
 
@@ -17,8 +16,8 @@ const EMPTY: Reading = {
   sessionUsd: null,
   turnUsd: null,
   isStreaming: false,
-  tokens: NO_TOKENS,
-  turnTokens: NO_TOKENS,
+  usage: {},
+  turnUsage: {},
   pricedBy: 'ledger',
   customUsd: 0,
   updateVersion: null,
@@ -34,7 +33,7 @@ const EMPTY: Reading = {
 const reading = atom(
   { plugin: 'cc-statistics', key: 'reading' } as const,
   EMPTY,
-  { shape: 'reading-10' },
+  { shape: 'reading-11' },
 )
 
 // How often the row refreshes while a response streams (in chunks, so no
@@ -62,17 +61,6 @@ function money(amount: number, symbol: string): string {
   return amount < 0.1 ? `${symbol}${amount.toFixed(4)}` : `${symbol}${amount.toFixed(2)}`
 }
 
-// What the accumulated tokens cost at one row's rates: the prompt's
-// cache-created part is folded into the uncached input, since only the total
-// is kept.
-function priceTokens(tokens: Tokens, rates: Rates, multiplier: number): number {
-  const uncached = Math.max(0, tokens.input - tokens.cached)
-
-  return (uncached * rates.input
-    + tokens.cached * rates.cacheRead
-    + tokens.output * rates.output) / 1_000_000 * multiplier
-}
-
 function count(n: number): string {
   if (n >= 1_000_000) {
     return `${(n / 1_000_000).toFixed(2)}M`
@@ -95,18 +83,6 @@ function turnCost(sessionUsd: number | null, turnStartUsd: number | null): numbe
   }
 
   return Math.max(0, sessionUsd - turnStartUsd)
-}
-
-// One response's counts, added to what the session had moved so far.
-function withUsage(tokens: Tokens, usage: ModelUsage): Tokens {
-  return {
-    input: tokens.input
-      + usage.input_tokens
-      + usage.cache_read_input_tokens
-      + usage.cache_creation_input_tokens,
-    cached: tokens.cached + usage.cache_read_input_tokens,
-    output: tokens.output + usage.output_tokens,
-  }
 }
 
 // The plugin's own rates, when the person wrote them beside it. Read again at
@@ -241,7 +217,8 @@ async function newerVersion($: EngineInterface): Promise<string | null> {
     }
 
     if (onDisk !== null) {
-      return onDisk !== installed ? onDisk : null
+      // An older folder is a downgrade, not an update waiting to be taken.
+      return isNewer(onDisk, installed) ? onDisk : null
     }
 
     return await remoteVersion($, row.id.slice(prefix.length), installed)
@@ -273,9 +250,10 @@ async function checkUpdate($: EngineInterface): Promise<void> {
 // empty. The accumulator is mirrored into `$.store` under the session's id:
 // a reload, a respawn and a resume keep the id and read it back, a new chat
 // has a new id and starts at zero.
-// The conversation, by the text of its first user message: a restart resumes
-// under a new session id with a copied transcript, so the id changes while
-// that message does not. A brand-new chat has no message yet and no key.
+// The conversation, by its working directory and the text of its first user
+// message: a restart resumes under a new session id with a copied transcript,
+// so the id changes while those do not. The directory keeps two projects'
+// identical openers apart. A brand-new chat has no message yet and no key.
 let storeKey: string | null = null
 
 function hashText(text: string): string {
@@ -302,7 +280,8 @@ async function accumulatorKey($: EngineInterface): Promise<string | null> {
       return null
     }
 
-    storeKey = `reading:${hashText(opening.text)}`
+    const cwd = await $.session.cwd()
+    storeKey = `reading:${hashText(`${cwd}\n${opening.text}`)}`
 
     return storeKey
   } catch {
@@ -314,6 +293,9 @@ async function accumulatorKey($: EngineInterface): Promise<string | null> {
 // empty when the state did not survive, and the stored total is added to
 // whatever this load counts before it.
 let restoreNeeded = false
+// The one restore in flight: concurrent callers (session.start, turn.start,
+// a response settling) share it, so the stored total is added exactly once.
+let restoring: Promise<void> | null = null
 
 async function persistReading($: EngineInterface): Promise<void> {
   // A response can end before the store was read (session.start runs before
@@ -329,17 +311,44 @@ async function persistReading($: EngineInterface): Promise<void> {
 
   try {
     const row = await read($, reading)
-    await $.store.set(key, { tokens: row.tokens, customUsd: row.customUsd, model: row.model })
+    await $.store.set(key, { usage: row.usage, customUsd: row.customUsd, model: row.model })
   } catch {
     // A refused write costs the next restart, never the row on screen.
   }
 }
 
-async function restoreReading($: EngineInterface): Promise<void> {
-  if (!restoreNeeded) {
-    return
+// An older save's three totals, before counts were kept per model.
+function readLegacyTokens(raw: unknown): Tokens | null {
+  if (raw === null || typeof raw !== 'object') {
+    return null
   }
 
+  const token = raw as { input?: unknown; cached?: unknown; output?: unknown }
+
+  if (typeof token.input !== 'number'
+    || typeof token.cached !== 'number'
+    || typeof token.output !== 'number') {
+    return null
+  }
+
+  return { input: token.input, cached: token.cached, output: token.output }
+}
+
+function restoreReading($: EngineInterface): Promise<void> {
+  if (!restoreNeeded) {
+    return Promise.resolve()
+  }
+
+  if (restoring === null) {
+    restoring = doRestore($).finally(() => {
+      restoring = null
+    })
+  }
+
+  return restoring
+}
+
+async function doRestore($: EngineInterface): Promise<void> {
   const key = await accumulatorKey($)
 
   if (key === null) {
@@ -355,49 +364,40 @@ async function restoreReading($: EngineInterface): Promise<void> {
       return
     }
 
-    const record = saved as { tokens?: unknown; customUsd?: unknown; model?: unknown }
-    const counts = record.tokens
-
-    if (counts === null || typeof counts !== 'object') {
-      return
-    }
-
-    const token = counts as { input?: unknown; cached?: unknown; output?: unknown }
-
-    if (typeof token.input !== 'number'
-      || typeof token.cached !== 'number'
-      || typeof token.output !== 'number') {
-      return
-    }
-
-    const tokens: Tokens = { input: token.input, cached: token.cached, output: token.output }
-    const customUsd = typeof record.customUsd === 'number' ? record.customUsd : 0
+    const record = saved as { usage?: unknown; tokens?: unknown; customUsd?: unknown; model?: unknown }
     const model = typeof record.model === 'string' ? record.model : null
+    // The current save holds a row per model; an older one holds three totals.
+    const current = readTable(record.usage)
+    const legacy = readLegacyTokens(record.tokens)
+    const stored = current !== null && Object.keys(current).length > 0
+      ? current
+      : legacy !== null
+        ? legacyTable(legacy, model)
+        : null
+
+    if (stored === null) {
+      return
+    }
+
+    const customUsd = typeof record.customUsd === 'number' ? record.customUsd : 0
 
     // The state was empty when this load began, so whatever it holds now is
-    // this load's own count: the stored total goes on top of it.
+    // this load's own count: the stored counts go on top of it.
     await update($, reading, row => ({
       ...row,
-      tokens: {
-        input: tokens.input + row.tokens.input,
-        cached: tokens.cached + row.tokens.cached,
-        output: tokens.output + row.tokens.output,
-      },
+      usage: mergeTables(row.usage, stored),
       customUsd: customUsd + row.customUsd,
       model: model ?? row.model,
     }))
 
-    // With the menu's rates in force, the restored counts are priced here
-    // rather than left on the engine's ledger, which would read as dollars
-    // under the chosen symbol.
-    const stored = await savedRates($)
-    const active = withRates(await loadPricing($), stored)
-    const bound = model ?? (await read($, reading)).model
-    const rates = active === null || bound === null ? null : ratesFor(active, bound)
+    // With the menu's rates in force, the restored counts are priced here,
+    // each model at its own row, rather than left on the engine's ledger,
+    // which would read as dollars under the chosen symbol.
+    const active = withRates(await loadPricing($), await savedRates($))
 
-    if (active !== null && rates !== null && bound !== null) {
+    if (active !== null && hasRates(active)) {
       await update($, reading, row => {
-        const sessionUsd = priceTokens(row.tokens, rates, active.multiplier)
+        const sessionUsd = priceUsage(row.usage, active)
 
         return { ...row, pricedBy: 'custom' as const, customUsd: sessionUsd, sessionUsd, turnUsd: 0 }
       })
@@ -595,7 +595,7 @@ export const register: Register = on => {
     // the same session: keep what the row already counted instead of zeroing
     // it, or every reload reads as a reset. A row that is empty here lost its
     // state, and the store's total is waiting for it.
-    restoreNeeded = (await read($, reading)).tokens.input === 0
+    restoreNeeded = Object.keys((await read($, reading)).usage).length === 0
     await restoreReading($)
     await update($, reading, row => ({
       ...row,
@@ -662,6 +662,11 @@ export const register: Register = on => {
         }
       }
 
+      // The next conversation names its own store entry: the ended one's key
+      // must not carry its counts into a /clear's new chat. A resume keeps
+      // the conversation, so the cleared row reads the stored counts back.
+      storeKey = null
+      restoreNeeded = e.reason === 'resume'
       turnStartUsd = null
       await update($, reading, () => ({ ...EMPTY }))
     }
@@ -695,7 +700,7 @@ export const register: Register = on => {
         tps: null,
         sessionUsd: row.sessionUsd,
         turnUsd: 0,
-        turnTokens: NO_TOKENS,
+        turnUsage: {},
         // The turn's first request is about to leave: the row waits, not dashes.
         isStreaming: true,
         pricedBy: 'custom' as const,
@@ -713,7 +718,7 @@ export const register: Register = on => {
       tps: null,
       sessionUsd: turnStartUsd ?? row.sessionUsd,
       turnUsd: null,
-      turnTokens: NO_TOKENS,
+      turnUsage: {},
       isStreaming: true,
       pricedBy,
     }))
@@ -778,37 +783,33 @@ export const register: Register = on => {
         const active = pricing
 
         if (active !== null && hasRates(active)) {
-          // Priced here at the person's own rates.
-          const rates = usage === null ? null : ratesFor(active, usage.model)
-          const note = usage !== null && rates === null ? unpricedNote(usage.model) : null
+          // Priced here at the person's own rates, each model at its own row.
+          const note = usage !== null && ratesFor(active, usage.model) === null
+            ? unpricedNote(usage.model)
+            : null
 
           if (note !== null) {
             $.ui.log(note)
           }
 
-          // The costs follow the tokens at the row's rates, so a reprice (a
-          // saved rate, a restore) can never leave them behind.
-          const written = await update($, reading, row => {
-            const tokens = usage === null ? row.tokens : withUsage(row.tokens, usage)
-            const turnTokens = usage === null ? row.turnTokens : withUsage(row.turnTokens, usage)
-            const sessionUsd = rates === null
-              ? row.sessionUsd
-              : priceTokens(tokens, rates, active.multiplier)
-            const turnUsd = rates === null
-              ? row.turnUsd
-              : priceTokens(turnTokens, rates, active.multiplier)
+          // The costs follow the tokens at each model's rates, so a reprice
+          // (a saved rate, a restore) can never leave them behind.
+          await update($, reading, row => {
+            const sessionUsage = usage === null ? row.usage : addUsage(row.usage, usage)
+            const turnUsage = usage === null ? row.turnUsage : addUsage(row.turnUsage, usage)
+            const sessionUsd = priceUsage(sessionUsage, active)
 
             return {
               ...row,
               ttftMs: row.ttftMs ?? ttftMs,
               tps,
               isStreaming: false,
-              tokens,
-              turnTokens,
+              usage: sessionUsage,
+              turnUsage,
               model: usage === null ? row.model : usage.model,
-              customUsd: sessionUsd ?? row.customUsd,
+              customUsd: sessionUsd,
               sessionUsd,
-              turnUsd,
+              turnUsd: priceUsage(turnUsage, active),
               pricedBy: 'custom' as const,
             }
           })
@@ -822,13 +823,13 @@ export const register: Register = on => {
           const delta = turnCost(engineUsd, turnStartUsd)
           const turnUsd = delta !== null ? delta * multiplier : null
 
-          const written = await update($, reading, row => ({
+          await update($, reading, row => ({
             ...row,
             ttftMs: row.ttftMs ?? ttftMs,
             tps,
             isStreaming: false,
-            tokens: usage === null ? row.tokens : withUsage(row.tokens, usage),
-            turnTokens: usage === null ? row.turnTokens : withUsage(row.turnTokens, usage),
+            usage: usage === null ? row.usage : addUsage(row.usage, usage),
+            turnUsage: usage === null ? row.turnUsage : addUsage(row.turnUsage, usage),
             model: usage === null ? row.model : usage.model,
             sessionUsd: sessionUsd ?? row.sessionUsd,
             turnUsd,
@@ -867,36 +868,30 @@ export const register: Register = on => {
 
       if (usage !== undefined) {
         if (active !== null && hasRates(active)) {
-          const rates = ratesFor(active, usage.model)
-          const note = rates === null ? unpricedNote(usage.model) : null
+          const note = ratesFor(active, usage.model) === null ? unpricedNote(usage.model) : null
 
           if (note !== null) {
             $.ui.log(note)
           }
 
-          const written = await update($, reading, row => {
-            const tokens = withUsage(row.tokens, usage)
-            const turnTokens = withUsage(row.turnTokens, usage)
-            const sessionUsd = rates === null
-              ? row.sessionUsd
-              : priceTokens(tokens, rates, active.multiplier)
-            const turnUsd = rates === null
-              ? row.turnUsd
-              : priceTokens(turnTokens, rates, active.multiplier)
+          await update($, reading, row => {
+            const sessionUsage = addUsage(row.usage, usage)
+            const turnUsage = addUsage(row.turnUsage, usage)
+            const sessionUsd = priceUsage(sessionUsage, active)
 
             return {
               ...row,
-              tokens,
-              turnTokens,
-              customUsd: sessionUsd ?? row.customUsd,
+              usage: sessionUsage,
+              turnUsage,
+              customUsd: sessionUsd,
               sessionUsd,
-              turnUsd,
+              turnUsd: priceUsage(turnUsage, active),
               pricedBy: 'custom' as const,
             }
           })
           void persistReading($)
         } else {
-          const written = await update($, reading, row => ({ ...row, tokens: withUsage(row.tokens, usage) }))
+          await update($, reading, row => ({ ...row, usage: addUsage(row.usage, usage) }))
           void persistReading($)
         }
       }
@@ -938,9 +933,10 @@ export const register: Register = on => {
     const tps = row.tps !== null
       ? `${rate(row.tps)} token/s`
       : row.isStreaming ? '…' : '—'
-    const moved = row.tokens.input + row.tokens.output
+    const totals = totalsOf(row.usage)
+    const moved = totals.input + totals.output
     const tokens = moved > 0 ? count(moved) : '—'
-    const cache = percent(row.tokens.cached, row.tokens.input)
+    const cache = percent(totals.cached, totals.input)
     // The switch redraws the row at once: the symbol follows it, whichever
     // table priced the numbers. The engine's ledger is in dollars, so with no
     // custom rates the yuan mark sits on a dollar amount.
@@ -1045,22 +1041,22 @@ export const register: Register = on => {
       void saveRates($, entry)
       pricing = withRates(filePricing, entry)
       const active = pricing
-      const rowRates = active === null ? null : ratesFor(active, model)
 
-      if (active === null || rowRates === null) {
+      if (active === null) {
         return
       }
 
-      // The row reprices what it already counted, the way the new numbers ask.
+      // The row reprices what it already counted, each model at its own row's
+      // rates — the model just edited and every other one alike.
       await update($, reading, row => {
-        const sessionUsd = priceTokens(row.tokens, rowRates, active.multiplier)
+        const sessionUsd = priceUsage(row.usage, active)
 
         return {
           ...row,
           pricedBy: 'custom' as const,
           customUsd: sessionUsd,
           sessionUsd,
-          turnUsd: priceTokens(row.turnTokens, rowRates, active.multiplier),
+          turnUsd: priceUsage(row.turnUsage, active),
         }
       })
     }

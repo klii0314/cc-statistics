@@ -15,10 +15,10 @@ export type Reading = {
   turnUsd: number | null
   /** True while a model response of the turn is streaming. */
   isStreaming: boolean
-  /** Tokens this session has moved, as the API reported them. */
-  tokens: Tokens
-  /** Tokens the current turn has moved, reset at its start. */
-  turnTokens: Tokens
+  /** Tokens this session has moved, a row per model id, as the API reported them. */
+  usage: UsageTable
+  /** Tokens the current turn has moved, a row per model id, reset at its start. */
+  turnUsage: UsageTable
   /**
    * How the two costs were priced: `ledger` is the engine's `/cost`, `custom`
    * is the plugin's own rates from `pricing.json` (or its multiplier).
@@ -84,8 +84,22 @@ export type Fields = {
 }
 
 /**
- * The session's token counts, added up by the mod from each response's usage:
- * every main-loop request, and each subagent's turn when it ended.
+ * One response's token counts, as the API names them: the four kinds a rate
+ * row prices.
+ */
+export type UsageCounts = {
+  input_tokens: number
+  output_tokens: number
+  cache_read_input_tokens: number
+  cache_creation_input_tokens: number
+}
+
+/** The session's (or turn's) counts, a row per model id that answered. */
+export type UsageTable = Record<string, UsageCounts>
+
+/**
+ * The session's token counts added up for display: every main-loop request,
+ * and each subagent's turn when it ended.
  */
 export type Tokens = {
   /** Prompt tokens sent: uncached, cache-written and cache-read together. */

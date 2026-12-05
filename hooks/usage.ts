@@ -1,6 +1,6 @@
 import type { Tokens, UsageCounts, UsageTable } from '../types'
 import type { Pricing } from './pricing'
-import { costOf, ratesFor } from './pricing'
+import { costOf, isModelKey, ratesFor } from './pricing'
 
 /** A model's counts before anything was answered over it. */
 export const NO_COUNTS: UsageCounts = {
@@ -44,7 +44,7 @@ export function readTable(raw: unknown): UsageTable | null {
   for (const [model, row] of Object.entries(raw)) {
     const counts = readCounts(row)
 
-    if (counts !== null) {
+    if (counts !== null && isModelKey(model)) {
       table[model] = counts
     }
   }

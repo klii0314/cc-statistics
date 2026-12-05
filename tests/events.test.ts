@@ -83,6 +83,8 @@ type WorldOptions = {
   usd?: number
   /** Have the model's own stream throw instead of answering. */
   failStream?: boolean
+  /** Milliseconds to wait before each step's first token, by step index. */
+  stepDelays?: number[]
 }
 
 // The world beneath the plugin: a held clock, an in-memory store holding the
@@ -106,6 +108,12 @@ function world(on: On, options: WorldOptions = {}) {
     if (options.failStream === true) {
       await clock.advance(100)
       throw new Error('the stream broke')
+    }
+
+    const delay = options.stepDelays?.[e.index] ?? 0
+
+    if (delay > 0) {
+      await clock.advance(delay)
     }
 
     yield { kind: 'text', index: 0, text: 'ok' }
@@ -276,7 +284,13 @@ test('a same-hash entry owned by another conversation keeps its own slot', async
   expect(await shown($, /\$3\.00/)).toBe('$3.00')
   expect(await shown($, /1\.00M/)).toBe('1.00M')
   expect(log.sets).toContain(`${base}:2`)
-  expect(log.get(base)).toEqual(foreign)
+  // The neighbour is not adopted; the prune may only rewrite its opener to a
+  // digest and stamp it, never its counts.
+  expect(log.get(base)).toMatchObject({
+    usage: foreign.usage,
+    customUsd: foreign.customUsd,
+    model: foreign.model,
+  })
 
   // /clear removes this conversation's slot, not the neighbour's.
   await clear($)
@@ -306,9 +320,12 @@ test('an entry stamped with its conversation reads back with its counts intact',
   await start($)
 
   // The owner matches, so the same slot is used and its counts restore; the
-  // claim's stamp must not overwrite them.
+  // claim's stamp must not overwrite them, and it migrates the opener itself
+  // to a digest so the text is not kept.
   expect(await shown($, /\$3\.00/)).toBe('$3.00')
-  expect(log.get(key)).toMatchObject({ usage: saved, cwd: '/proj', opener: 'hello' })
+  expect(log.get(key)).toMatchObject({ usage: saved, cwd: '/proj' })
+  expect((log.get(key) as { opener?: string }).opener?.startsWith('v2:')).toBe(true)
+  expect(JSON.stringify(log.get(key))).not.toContain('hello')
 
   await $.turn.start({ text: 'go', turnId: 't1' })
   await step($, 't1', 0, 'claude-sonnet-5-5')
@@ -450,4 +467,66 @@ test('a stream that throws does not leave the row waiting', async ($, on) => {
   // The waiting `…` is cleared even though no stop chunk ever arrived.
   expect(await shown($, /^…$/)).toBeUndefined()
   expect(await shown($, /^—$/)).toBe('—')
+})
+
+test('TTFT follows the latest request in a turn', async ($, on) => {
+  const { clock } = world(on, { stepDelays: [500, 1500] })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await step($, 't1', 1, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  // The second request's wait, not the first one's.
+  expect(await shown($, /1\.50s/)).toBe('1.50s')
+  expect(await shown($, /0\.50s/)).toBeUndefined()
+})
+
+test('an entry from before savedAt is stamped so it can expire', async ($, on) => {
+  const usage = {
+    'claude-sonnet-5-5': {
+      input_tokens: 5,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+    },
+  }
+  const { clock, log } = world(on, {
+    entries: {
+      'reading:deadbeef': { usage, cwd: '/proj', opener: 'a private first message' },
+    },
+  })
+
+  await clear($)
+  await start($)
+  await clock.settle()
+
+  const stamped = log.get('reading:deadbeef') as { savedAt?: unknown; usage?: unknown; opener?: unknown }
+
+  expect(typeof stamped.savedAt).toBe('number')
+  expect(stamped.usage).toEqual(usage)
+  // The old entry's opener text is replaced by the digest.
+  expect(typeof stamped.opener).toBe('string')
+  expect((stamped.opener as string).startsWith('v2:')).toBe(true)
+  expect(JSON.stringify(stamped)).not.toContain('private')
+})
+
+test('an entry untouched for a month is pruned', async ($, on) => {
+  const { clock, log } = world(on, {
+    entries: {
+      'reading:deadbeef': {
+        usage: {},
+        savedAt: 0,
+      },
+    },
+  })
+
+  await clear($)
+  await clock.advance(31 * 24 * 60 * 60_000)
+  await start($)
+  await clock.settle()
+
+  expect(log.get('reading:deadbeef')).toBeUndefined()
 })

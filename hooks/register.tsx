@@ -3,7 +3,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Fields, Reading, StoredPricing, Tokens } from '../types'
 import { ALL_FIELDS, readFields, sameFields } from './fields'
-import { hasRates, parsePricing, ratesFor, readRates, withRates } from './pricing'
+import { hasRates, isModelKey, parsePricing, ratesFor, readRates, withRates } from './pricing'
 import type { Pricing, Rates } from './pricing'
 import { addUsage, estimateTokens, legacyTable, mergeTables, priceUsage, readTable, totalsOf } from './usage'
 import { isNewer, pluginJsonUrl, repoOf } from './versions'
@@ -166,8 +166,23 @@ async function loadPricing($: EngineInterface): Promise<Pricing | null> {
 // waiting to be taken. The check runs behind a draw, throttled, and never per
 // piece of the stream.
 const CHECK_EVERY_MS = 15 * 60_000
-let lastCheckAt = 0
+const CHECK_TIMEOUT_MS = 20_000
+let lastCheckAt: number | null = null
 let isChecking = false
+
+// A check that never answers (a fetch or a CLI call stuck) must not leave
+// `isChecking` set forever, which would stop every later check.
+async function within<T>($: EngineInterface, work: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: { cancel: () => void } | undefined
+  const timeout = new Promise<undefined>(resolve => {
+    timer = $.clock.after(ms, () => resolve(undefined)) as unknown as { cancel: () => void }
+  })
+  try {
+    return await Promise.race([work, timeout])
+  } finally {
+    timer?.cancel()
+  }
+}
 
 // The directory holding known_marketplaces.json, found by climbing out of the
 // installed copy (`.../.claude/plugins/cache/<market>/<plugin>/<version>`).
@@ -287,15 +302,23 @@ async function newerVersion($: EngineInterface): Promise<string | null> {
 }
 
 async function checkUpdate($: EngineInterface): Promise<void> {
-  if (isChecking || Date.now() - lastCheckAt < CHECK_EVERY_MS) {
+  const now = await $.clock.now()
+
+  if (isChecking || (lastCheckAt !== null && now - lastCheckAt < CHECK_EVERY_MS)) {
     return
   }
 
   isChecking = true
-  lastCheckAt = Date.now()
+  lastCheckAt = now
 
   try {
-    const latest = await newerVersion($)
+    const latest = await within($, newerVersion($), CHECK_TIMEOUT_MS)
+
+    // No answer in time is not "no newer version": keep the last answer.
+    if (latest === undefined) {
+      return
+    }
+
     await update($, reading, row => (row.updateVersion === latest ? row : { ...row, updateVersion: latest }))
   } catch {
     // A check that cannot run leaves the last answer.
@@ -318,6 +341,8 @@ async function checkUpdate($: EngineInterface): Promise<void> {
 // same opener share it outright, so the entry itself carries its owner: a
 // slot whose owner names another conversation is skipped in favour of the
 // next one (`reading:<hash>:2`, `:3`, …), and /clear removes only its own.
+// The owner's opener is a digest, not the text: the store never keeps what a
+// person typed as their first message.
 let storeKey: string | null = null
 let storeOwner: Owner | null = null
 
@@ -350,6 +375,27 @@ function hashText(text: string): string {
   return (hash >>> 0).toString(16)
 }
 
+// Two passes over the opener: the slot key's single 32-bit hash is enough to
+// find a conversation, and this stricter pair tells colliding ones apart
+// without writing the text itself to the store.
+function ownerDigest(text: string): string {
+  return `v2:${hashText(text)}:${hashText(`\u0000${text}`)}`
+}
+
+function sameOwner(stamped: Owner, cwd: string, text: string, digest: string): boolean {
+  if (stamped.cwd !== cwd) {
+    return false
+  }
+
+  if (stamped.opener === digest) {
+    return true
+  }
+
+  // An entry from before the digest was kept holds the opener itself: match
+  // it exactly, and the claim below rewrites it with the digest.
+  return !stamped.opener.startsWith('v2:') && stamped.opener === text
+}
+
 async function accumulatorKey($: EngineInterface): Promise<string | null> {
   if (storeKey !== null) {
     return storeKey
@@ -364,7 +410,8 @@ async function accumulatorKey($: EngineInterface): Promise<string | null> {
     }
 
     const cwd = await $.session.cwd()
-    const owner: Owner = { cwd, opener: opening.text }
+    const digest = ownerDigest(opening.text)
+    const owner: Owner = { cwd, opener: digest }
     const base = `reading:${hashText(`${cwd}\n${opening.text}`)}`
 
     for (let slot = 0; slot < MAX_SLOTS; slot += 1) {
@@ -372,7 +419,7 @@ async function accumulatorKey($: EngineInterface): Promise<string | null> {
       const saved = await $.store.get(key)
       const stamped = readOwner(saved)
 
-      if (stamped !== null && (stamped.cwd !== cwd || stamped.opener !== opening.text)) {
+      if (stamped !== null && !sameOwner(stamped, cwd, opening.text, digest)) {
         continue
       }
 
@@ -408,7 +455,7 @@ let restoreNeeded = false
 // a response settling) share it, so the stored total is added exactly once.
 let restoring: Promise<void> | null = null
 
-async function persistReading($: EngineInterface): Promise<void> {
+async function writeReading($: EngineInterface): Promise<void> {
   // A response can end before the store was read (session.start runs before
   // the transcript is there to name the conversation): settle it first, so
   // the write carries the old total rather than replacing it.
@@ -435,6 +482,21 @@ async function persistReading($: EngineInterface): Promise<void> {
   } catch {
     // A refused write costs the next restart, never the row on screen.
   }
+}
+
+// Writes queue behind one another. Two responses (or a subagent's turn and a
+// main-loop step) can settle before the first write lands; without a queue the
+// older snapshot could arrive last and replace the newer total.
+let persistQueue: Promise<void> = Promise.resolve()
+
+function persistReading($: EngineInterface): Promise<void> {
+  // One write at a time, each reading the row when its turn comes. A failure
+  // never breaks the chain or surfaces as an unhandled rejection.
+  const next = persistQueue.then(() => writeReading($).catch(() => undefined))
+
+  persistQueue = next
+
+  return next
 }
 
 // An older save's three totals, before counts were kept per model.
@@ -579,7 +641,7 @@ function readStoredPricing(raw: unknown): StoredPricing | null {
     for (const [model, row] of Object.entries(models)) {
       const rates = readRates(row)
 
-      if (rates !== null) {
+      if (rates !== null && isModelKey(model)) {
         rows[model] = rates
       }
     }
@@ -710,10 +772,58 @@ async function pruneEntries($: EngineInterface): Promise<void> {
         continue
       }
 
-      const at = (saved as { savedAt?: unknown }).savedAt
+      const record = saved as Record<string, unknown>
+      const at = record.savedAt
 
       if (typeof at === 'number' && now - at > ENTRY_TTL_MS) {
-        await $.store.delete(key)
+        // Read once more: a conversation may have claimed (and re-stamped) the
+        // entry while this walked the keys.
+        const latest = await $.store.get(key)
+        const latestAt = latest !== null && typeof latest === 'object'
+          ? (latest as Record<string, unknown>).savedAt
+          : undefined
+
+        if (typeof latestAt !== 'number' || now - latestAt > ENTRY_TTL_MS) {
+          await $.store.delete(key)
+        }
+
+        continue
+      }
+
+      const stamped = readOwner(saved)
+      const needsTime = typeof at !== 'number'
+      const needsDigest = stamped !== null && !stamped.opener.startsWith('v2:')
+
+      if (!needsTime && !needsDigest) {
+        continue
+      }
+
+      // Work from the entry as it is now, not as it was a moment ago, so a
+      // claim's owner and timestamp are not overwritten by this older read.
+      const latest = await $.store.get(key)
+
+      if (latest === null || typeof latest !== 'object') {
+        continue
+      }
+
+      const current = latest as Record<string, unknown>
+      const currentOwner = readOwner(latest)
+      let next: Record<string, unknown> | null = null
+
+      if (typeof current.savedAt !== 'number') {
+        // An entry saved before savedAt was kept cannot be aged; start its
+        // clock now, so an abandoned one is not kept forever.
+        next = { ...current, savedAt: now }
+      }
+
+      if (currentOwner !== null && !currentOwner.opener.startsWith('v2:')) {
+        // An entry from before the digest was kept still holds the opener's
+        // text; replace it with the digest now.
+        next = { ...(next ?? current), opener: ownerDigest(currentOwner.opener) }
+      }
+
+      if (next !== null) {
+        await $.store.set(key, next)
       }
     }
   } catch {
@@ -1020,7 +1130,9 @@ export const register: Register = on => {
             // (a saved rate, a restore) can never leave them behind.
             await update($, reading, row => priceWith({
               ...row,
-              ttftMs: row.ttftMs ?? ttftMs,
+              // The row describes the latest request, as the README says; a
+              // step that saw no token keeps the one before it.
+              ttftMs: ttftMs ?? row.ttftMs,
               tps,
               isStreaming: false,
               usage: usage === null ? row.usage : addUsage(row.usage, usage),
@@ -1039,7 +1151,7 @@ export const register: Register = on => {
 
             await update($, reading, row => ({
               ...row,
-              ttftMs: row.ttftMs ?? ttftMs,
+              ttftMs: ttftMs ?? row.ttftMs,
               tps,
               isStreaming: false,
               usage: usage === null ? row.usage : addUsage(row.usage, usage),
@@ -1175,7 +1287,7 @@ export const register: Register = on => {
           // then ask for the redraw: whichever of these the surface honours,
           // the row stops offering the version it just took.
           await update($, reading, row => ({ ...row, updateVersion: null }))
-          lastCheckAt = 0
+          lastCheckAt = null
           void checkUpdate($)
           $.ui.invalidate('ui.render')
         }

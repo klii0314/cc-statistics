@@ -24,15 +24,15 @@ export function versionParts(version: string): number[] | null {
 
 /**
  * Whether `latest` names a higher version than `current`: parts compare left
- * to right, a missing part counts as 0. Two strings it cannot parse differ
- * only when they are not equal.
+ * to right, a missing part counts as 0. A version either side cannot parse is
+ * not an update: a tag like `dev` must not put an update button on the band.
  */
 export function isNewer(latest: string, current: string): boolean {
   const next = versionParts(latest)
   const now = versionParts(current)
 
   if (next === null || now === null) {
-    return latest.trim() !== current.trim()
+    return false
   }
 
   const length = Math.max(next.length, now.length)

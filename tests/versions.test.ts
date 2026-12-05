@@ -10,6 +10,9 @@ test('versions compare by their parts', () => {
   expect(isNewer('v1.2.3', '1.2.3')).toBe(false)
   expect(isNewer('0.5.6-beta', '0.5.5')).toBe(true)
   expect(versionParts('not a version')).toBeNull()
+  // A version the file cannot parse is not an update waiting to be taken.
+  expect(isNewer('dev', '0.10.0')).toBe(false)
+  expect(isNewer('0.10.1', 'not a version')).toBe(false)
 })
 
 test('a marketplace source names its GitHub repository', () => {

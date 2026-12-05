@@ -75,6 +75,23 @@ test('anything but a JSON object is no pricing at all', () => {
   expect(parsePricing('rates')).toBeNull()
 })
 
+test('a prototype key is not a model row', () => {
+  // JSON.parse keeps `__proto__` as an own key; reading it into the table
+  // would rewrite the table's prototype instead of adding a row.
+  const pricing = parsePricing(JSON.parse(`{
+    "models": {
+      "__proto__": ${JSON.stringify(ROW)},
+      "sonnet": ${JSON.stringify(ROW)}
+    }
+  }`))
+
+  if (pricing === null) {
+    throw new Error('the file should parse')
+  }
+
+  expect(Object.keys(pricing.models)).toEqual(['sonnet'])
+})
+
 test('the file\'s rows scale into the chosen currency, the menu\'s rows do not', () => {
   const file = parsePricing({ models: { sonnet: ROW }, fallback: { ...ROW, input: 2 } })
 

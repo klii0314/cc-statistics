@@ -58,6 +58,14 @@ export function readRates(raw: unknown): Rates | null {
 }
 
 /**
+ * Whether a model id can become a row without rewriting the table's prototype
+ * (`{"__proto__": …}` in a file is an object, not a model).
+ */
+export function isModelKey(name: string): boolean {
+  return name !== '__proto__' && name !== 'constructor' && name !== 'prototype'
+}
+
+/**
  * Reads the file's value: a malformed object gives null, and a malformed rate
  * row is left out, so one typo costs that model only.
  */
@@ -80,7 +88,7 @@ export function parsePricing(raw: unknown): Pricing | null {
     for (const [model, row] of Object.entries(table)) {
       const rates = readRates(row)
 
-      if (rates !== null) {
+      if (rates !== null && isModelKey(model)) {
         models[model] = rates
       }
     }
@@ -159,7 +167,9 @@ function inCurrency(pricing: Pricing | null, factor: number): Pricing | null {
   const models: Record<string, Rates> = {}
 
   for (const [model, rates] of Object.entries(pricing.models)) {
-    models[model] = scaleRates(rates, factor)
+    if (isModelKey(model)) {
+      models[model] = scaleRates(rates, factor)
+    }
   }
 
   return {

@@ -116,3 +116,10 @@ test('a stored table reads back row by row, a malformed row left out', () => {
   expect(readCounts({ ...COUNTS, output_tokens: -1 })).toBeNull()
   expect(readCounts({ ...COUNTS, input_tokens: Number.NaN })).toBeNull()
 })
+
+test('a prototype key is not a model row', () => {
+  const raw = JSON.parse(`{"__proto__":${JSON.stringify(COUNTS)},"good":${JSON.stringify(COUNTS)}}`)
+  const table = readTable(raw)
+
+  expect(table !== null && Object.keys(table)).toEqual(['good'])
+})

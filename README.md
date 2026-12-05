@@ -99,7 +99,7 @@ The `update` button decides in two ways: a folder install compares the folder's 
 
 ## Persistence and scope
 
-`tokens`, `cache` and the custom cost are the plugin's own counts: they begin when the plugin first sees a response, so earlier turns are not backfilled (cost is unaffected — that is the engine's ledger). They are mirrored into `$.store` under the conversation's working directory and first user message, so a restart, a resume or a worker respawn reads them back; a new conversation starts at zero, and `/clear` deletes the saved entry. The model shown in the menu is saved with them. An entry untouched for 30 days is pruned at the next session start.
+`tokens`, `cache` and the custom cost are the plugin's own counts: they begin when the plugin first sees a response, so earlier turns are not backfilled (cost is unaffected — that is the engine's ledger). They are mirrored into `$.store` under the conversation's working directory and first user message, so a restart, a resume or a worker respawn reads them back; a new conversation starts at zero, and `/clear` deletes the saved entry. Each entry is stamped with its conversation, so two chats with the same directory and opener keep separate entries instead of sharing counts, and `/clear` removes only its own. The model shown in the menu is saved with them. An entry untouched for 30 days is pruned at the next session start.
 
 `session` cost comes from the engine and resets with the session.
 

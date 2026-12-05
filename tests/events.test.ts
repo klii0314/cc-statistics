@@ -72,7 +72,7 @@ function memoryStore(on: On, entries: Record<string, unknown> = {}) {
   })
   on('store.keys', () => ({ value: [...map.keys()] }))
 
-  return { sets, deletes }
+  return { sets, deletes, get: (key: string) => map.get(key) }
 }
 
 type WorldOptions = {
@@ -232,6 +232,123 @@ test('a resume keeps the entry and the cleared row reads it back', async ($, on)
   await clock.settle()
 
   expect(await shown($, /\$3\.00/)).toBe('$3.00')
+})
+
+test('a same-hash entry owned by another conversation keeps its own slot', async ($, on) => {
+  const base = `reading:${hashText('/proj\nhello')}`
+  const foreign = {
+    usage: {
+      'claude-sonnet-5-5': {
+        input_tokens: 1_000_000,
+        output_tokens: 0,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+      },
+    },
+    customUsd: 3,
+    model: 'claude-sonnet-5-5',
+    savedAt: 0,
+    // The entry under this conversation's hash names a different opener: a
+    // collision, or the same opener reused by two chats — either way, not
+    // this conversation's counts.
+    cwd: '/proj',
+    opener: 'someone else entirely',
+  }
+  const { clock, log } = world(on, { entries: { [base]: foreign } })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  // Only this conversation's own million is counted and priced; the foreign
+  // entry's million is not adopted.
+  expect(await shown($, /\$3\.00/)).toBe('$3.00')
+  expect(await shown($, /1\.00M/)).toBe('1.00M')
+  expect(log.sets).toContain(`${base}:2`)
+  expect(log.get(base)).toEqual(foreign)
+
+  // /clear removes this conversation's slot, not the neighbour's.
+  await clear($)
+  expect(log.deletes).toContain(`${base}:2`)
+  expect(log.deletes).not.toContain(base)
+})
+
+test('an entry stamped with its conversation reads back with its counts intact', async ($, on) => {
+  const key = `reading:${hashText('/proj\nhello')}`
+  const saved = {
+    'claude-sonnet-5-5': {
+      input_tokens: 1_000_000,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+    },
+  }
+  const { clock, log, setOpener } = world(on, {
+    opener: 'sentinel',
+    entries: {
+      [key]: { usage: saved, customUsd: 3, model: 'claude-sonnet-5-5', savedAt: 0, cwd: '/proj', opener: 'hello' },
+    },
+  })
+
+  await clear($)
+  setOpener('hello')
+  await start($)
+
+  // The owner matches, so the same slot is used and its counts restore; the
+  // claim's stamp must not overwrite them.
+  expect(await shown($, /\$3\.00/)).toBe('$3.00')
+  expect(log.get(key)).toMatchObject({ usage: saved, cwd: '/proj', opener: 'hello' })
+
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  expect(await shown($, /\$6\.00/)).toBe('$6.00')
+  expect(log.sets).not.toContain(`${key}:2`)
+})
+
+test('a malformed pricing.json warns once, not at every turn', async ($, on) => {
+  const clock = mock.clock(on)
+  memoryStore(on)
+  const logs: unknown[] = []
+
+  on('session.cwd', () => ({ value: '/proj' }))
+  on('session.messages', () => ({ value: [{ role: 'user', text: 'hello', toolUses: [] }] }))
+  on('session.usage', () => ({ value: { ...USAGE, cost: { usd: 0.5 } } }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_$, e) {
+    yield { kind: 'text', index: 0, text: 'ok' }
+    yield { kind: 'stop', stopReason: 'end_turn', usage: counts(e.model, 100, 500) }
+
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+  // The file is there, and it is broken.
+  on('fs.exists', () => ({ value: true }))
+  on('fs.read', () => ({ value: '{ not json' }))
+  on('ui.log', (_$, e) => {
+    logs.push(e)
+
+    return { value: undefined }
+  })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+  await $.turn.start({ text: 'go', turnId: 't2' })
+  await clock.settle()
+
+  // The engine's ledger prices the row while the file cannot.
+  expect(await shown($, /\$0\.50/)).toBe('$0.50')
+  // session.start and both turns all read the file; the complaint logs once.
+  expect(logs.length).toBe(1)
+  expect(JSON.stringify(logs[0])).toContain('pricing.json')
 })
 
 test('the stream dates the first token and the stop counts the speed', async ($, on) => {

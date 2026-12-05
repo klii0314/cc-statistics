@@ -83,6 +83,20 @@ function turnCost(sessionUsd: number | null, turnStartUsd: number | null): numbe
   return Math.max(0, sessionUsd - turnStartUsd)
 }
 
+// The last complaint about pricing.json: the file is read again at every
+// turn, so a broken one logs once until its error changes, and a load that
+// succeeds (or finds no file) re-arms the warning.
+let pricingWarning: string | null = null
+
+function warnPricing($: EngineInterface, message: string): void {
+  if (pricingWarning === message) {
+    return
+  }
+
+  pricingWarning = message
+  $.ui.log(message)
+}
+
 // The plugin's own rates, when the person wrote them beside it. Read again at
 // every turn's start, so an edit lands on the next turn with no reload.
 async function loadPricing($: EngineInterface): Promise<Pricing | null> {
@@ -90,13 +104,39 @@ async function loadPricing($: EngineInterface): Promise<Pricing | null> {
 
   try {
     if (!(await $.fs.exists(path))) {
+      pricingWarning = null
+
       return null
     }
-
-    return parsePricing(JSON.parse(await $.fs.read(path)))
   } catch {
+    // No usable filesystem at all: the ledger prices, quietly as before.
     return null
   }
+
+  let parsed: unknown
+
+  try {
+    parsed = JSON.parse(await $.fs.read(path))
+  } catch (error) {
+    // The file is there but unreadable or malformed. An absent file means
+    // "no custom pricing"; a broken one is a mistake to surface, not to
+    // silently price from the ledger through.
+    warnPricing($, `cc-statistics: ${path} does not parse (${error instanceof Error ? error.message : String(error)}); falling back to the engine's ledger`)
+
+    return null
+  }
+
+  const pricing = parsePricing(parsed)
+
+  if (pricing === null) {
+    warnPricing($, `cc-statistics: ${path} is not a pricing object; falling back to the engine's ledger`)
+
+    return null
+  }
+
+  pricingWarning = null
+
+  return pricing
 }
 
 // ---- the update button's check -------------------------------------------
@@ -252,7 +292,31 @@ async function checkUpdate($: EngineInterface): Promise<void> {
 // message: a restart resumes under a new session id with a copied transcript,
 // so the id changes while those do not. The directory keeps two projects'
 // identical openers apart. A brand-new chat has no message yet and no key.
+//
+// The key is only a 32-bit hash of those two, and two conversations with the
+// same opener share it outright, so the entry itself carries its owner: a
+// slot whose owner names another conversation is skipped in favour of the
+// next one (`reading:<hash>:2`, `:3`, …), and /clear removes only its own.
 let storeKey: string | null = null
+let storeOwner: Owner | null = null
+
+type Owner = { cwd: string; opener: string }
+
+function readOwner(raw: unknown): Owner | null {
+  if (raw === null || typeof raw !== 'object') {
+    return null
+  }
+
+  const record = raw as { cwd?: unknown; opener?: unknown }
+
+  return typeof record.cwd === 'string' && typeof record.opener === 'string'
+    ? { cwd: record.cwd, opener: record.opener }
+    : null
+}
+
+// How many same-hash slots to try before doing without persistence: more
+// colliding conversations than this is already far past a realistic accident.
+const MAX_SLOTS = 32
 
 function hashText(text: string): string {
   let hash = 2166136261
@@ -279,9 +343,37 @@ async function accumulatorKey($: EngineInterface): Promise<string | null> {
     }
 
     const cwd = await $.session.cwd()
-    storeKey = `reading:${hashText(`${cwd}\n${opening.text}`)}`
+    const owner: Owner = { cwd, opener: opening.text }
+    const base = `reading:${hashText(`${cwd}\n${opening.text}`)}`
 
-    return storeKey
+    for (let slot = 0; slot < MAX_SLOTS; slot += 1) {
+      const key = slot === 0 ? base : `${base}:${slot + 1}`
+      const saved = await $.store.get(key)
+      const stamped = readOwner(saved)
+
+      if (stamped !== null && (stamped.cwd !== cwd || stamped.opener !== opening.text)) {
+        continue
+      }
+
+      storeKey = key
+      storeOwner = owner
+
+      // Claim the slot at once: a parallel conversation with the same opener
+      // must see the owner before this one has priced its first response,
+      // or both would pick the same empty slot and overwrite each other. An
+      // entry from before owners were kept has none: the first conversation
+      // to ask adopts it (its counts are kept), and the stamp names it now.
+      try {
+        const record = saved !== null && typeof saved === 'object' ? saved : {}
+        await $.store.set(key, { ...record, ...owner, savedAt: await $.clock.now() })
+      } catch {
+        // A refused stamp still leaves the key usable for this load.
+      }
+
+      return key
+    }
+
+    return null
   } catch {
     return null
   }
@@ -310,7 +402,15 @@ async function persistReading($: EngineInterface): Promise<void> {
   try {
     const row = await read($, reading)
     const savedAt = await $.clock.now()
-    await $.store.set(key, { usage: row.usage, customUsd: row.customUsd, model: row.model, savedAt })
+    await $.store.set(key, {
+      usage: row.usage,
+      customUsd: row.customUsd,
+      model: row.model,
+      savedAt,
+      // The owner the slot was claimed with, so the next load can tell this
+      // conversation from a colliding one.
+      ...(storeOwner ?? {}),
+    })
   } catch {
     // A refused write costs the next restart, never the row on screen.
   }
@@ -411,6 +511,10 @@ async function doRestore($: EngineInterface): Promise<void> {
 // `$.store`, and every session reads it back at its start and on a timer.
 const FIELDS_KEY = 'fields'
 const FIELD_SYNC_MS = 3000
+// Registered once per module load: a second session.start within the same
+// load must not stack another timer on the first. A reload or a respawn is a
+// fresh module and registers its own.
+let syncStarted = false
 
 async function savedFields($: EngineInterface): Promise<Fields | null> {
   try {
@@ -677,28 +781,31 @@ export const register: Register = on => {
       await update($, reading, row => (row.exchangeRate === sharedFx ? row : { ...row, exchangeRate: sharedFx }))
     }
 
-    $.clock.every(FIELD_SYNC_MS, async () => {
-      const saved = await savedFields($)
+    if (!syncStarted) {
+      syncStarted = true
+      $.clock.every(FIELD_SYNC_MS, async () => {
+        const saved = await savedFields($)
 
-      if (saved !== null) {
-        await update($, reading, row => (sameFields(row.fields, saved) ? row : { ...row, fields: saved }))
-      }
+        if (saved !== null) {
+          await update($, reading, row => (sameFields(row.fields, saved) ? row : { ...row, fields: saved }))
+        }
 
-      const rates = await savedRates($)
-      await update($, reading, row => (sameRates(row.rates, rates) ? row : { ...row, rates }))
+        const rates = await savedRates($)
+        await update($, reading, row => (sameRates(row.rates, rates) ? row : { ...row, rates }))
 
-      const currency = await savedCurrency($)
+        const currency = await savedCurrency($)
 
-      if (currency !== null) {
-        await update($, reading, row => (row.currency === currency ? row : { ...row, currency }))
-      }
+        if (currency !== null) {
+          await update($, reading, row => (row.currency === currency ? row : { ...row, currency }))
+        }
 
-      const fx = await savedExchangeRate($)
+        const fx = await savedExchangeRate($)
 
-      if (fx !== null) {
-        await update($, reading, row => (row.exchangeRate === fx ? row : { ...row, exchangeRate: fx }))
-      }
-    })
+        if (fx !== null) {
+          await update($, reading, row => (row.exchangeRate === fx ? row : { ...row, exchangeRate: fx }))
+        }
+      })
+    }
 
     // Ask behind the turn, not inside it: the answer lands in the row.
     void checkUpdate($)

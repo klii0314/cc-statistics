@@ -79,6 +79,10 @@ type WorldOptions = {
   opener?: string
   entries?: Record<string, unknown>
   outputTokens?: number
+  /** What the engine's ledger reports, in US dollars. */
+  usd?: number
+  /** Have the model's own stream throw instead of answering. */
+  failStream?: boolean
 }
 
 // The world beneath the plugin: a held clock, an in-memory store holding the
@@ -93,12 +97,17 @@ function world(on: On, options: WorldOptions = {}) {
 
   on('session.cwd', () => ({ value: '/proj' }))
   on('session.messages', () => ({ value: [{ role: 'user', text: opener, toolUses: [] }] }))
-  on('session.usage', () => ({ value: USAGE }))
+  on('session.usage', () => ({ value: { ...USAGE, cost: { usd: options.usd ?? 0 } } }))
   on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
   on('turn.step', async function* (_$, e) {
+    if (options.failStream === true) {
+      await clock.advance(100)
+      throw new Error('the stream broke')
+    }
+
     yield { kind: 'text', index: 0, text: 'ok' }
     yield { kind: 'stop', stopReason: 'end_turn', usage: counts(e.model, 1_000_000, output) }
 
@@ -381,4 +390,64 @@ test('the stream dates the first token and the stop counts the speed', async ($,
   expect(await shown($, /500 token\/s/)).toBe('500 token/s')
   // No rates of its own: the engine's ledger prices the row.
   expect(await shown($, /\$0\.50/)).toBe('$0.50')
+})
+
+test('pricing.json dollar rates are converted under ¥', async ($, on) => {
+  const { clock } = world(on, {
+    entries: { rates: null, currency: 'cny', exchangeRate: 7.2 },
+  })
+  on('fs.exists', () => ({ value: true }))
+  on('fs.read', () => ({
+    value: JSON.stringify({ models: { sonnet: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } } }),
+  }))
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  // The file's $3 per million becomes ¥21.60, not ¥3.00.
+  expect(await shown($, /¥21\.60/)).toBe('¥21.60')
+})
+
+test('a multiplier alone still converts the ledger under ¥', async ($, on) => {
+  const { clock } = world(on, {
+    usd: 0.5,
+    entries: { rates: null, currency: 'cny', exchangeRate: 7.2 },
+  })
+  on('fs.exists', () => ({ value: true }))
+  on('fs.read', () => ({ value: JSON.stringify({ multiplier: 2 }) }))
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  // $0.50 scaled by 2 is $1, shown at ¥7.20 — not ¥1.00.
+  expect(await shown($, /¥7\.20/)).toBe('¥7.20')
+})
+
+test('a stream that throws does not leave the row waiting', async ($, on) => {
+  const { clock } = world(on, { failStream: true })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+
+  let threw = false
+
+  try {
+    await step($, 't1', 0, 'claude-sonnet-5-5')
+  } catch {
+    threw = true
+  }
+
+  await clock.settle()
+
+  expect(threw).toBe(true)
+  // The waiting `…` is cleared even though no stop chunk ever arrived.
+  expect(await shown($, /^…$/)).toBeUndefined()
+  expect(await shown($, /^—$/)).toBe('—')
 })

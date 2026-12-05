@@ -9,9 +9,14 @@ export type Reading = {
   ttftMs: number | null
   /** Output tokens per second over the latest step's stream. */
   tps: number | null
-  /** US dollars this session has cost so far, every model call included. */
+  /**
+   * What this session has cost so far, every model call included, in the unit
+   * `pricedBy` names: the ledger's figure is US dollars (the renderer converts
+   * it with the exchange rate under `¥`); the plugin's own rates are already
+   * in the chosen currency.
+   */
   sessionUsd: number | null
-  /** US dollars the latest turn has cost so far. */
+  /** What the latest turn has cost so far, in the same unit as `sessionUsd`. */
   turnUsd: number | null
   /** True while a model response of the turn is streaming. */
   isStreaming: boolean
@@ -20,11 +25,16 @@ export type Reading = {
   /** Tokens the current turn has moved, a row per model id, reset at its start. */
   turnUsage: UsageTable
   /**
-   * How the two costs were priced: `ledger` is the engine's `/cost`, `custom`
-   * is the plugin's own rates from `pricing.json` (or its multiplier).
+   * Where the two costs came from: `ledger` is the engine's `/cost` (with any
+   * multiplier `pricing.json` names), always US dollars; `custom` is priced
+   * from rate rows — the file's (converted into the chosen currency) and the
+   * menu's (typed in it).
    */
   pricedBy: 'ledger' | 'custom'
-  /** US dollars the plugin has priced itself this session (custom rates only). */
+  /**
+   * What the plugin's own rates have priced this session, in the chosen
+   * currency (`custom` only; 0 when the ledger prices the row).
+   */
   customUsd: number
   /**
    * The newer version the band offers, when one is installed but not taken;

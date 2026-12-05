@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { costOf, hasRates, parsePricing, ratesFor } from '../hooks/pricing'
+import { costOf, hasRates, parsePricing, ratesFor, withRates } from '../hooks/pricing'
 
 const ROW = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }
 
@@ -73,4 +73,44 @@ test('anything but a JSON object is no pricing at all', () => {
   expect(parsePricing(null)).toBeNull()
   expect(parsePricing([])).toBeNull()
   expect(parsePricing('rates')).toBeNull()
+})
+
+test('the file\'s rows scale into the chosen currency, the menu\'s rows do not', () => {
+  const file = parsePricing({ models: { sonnet: ROW }, fallback: { ...ROW, input: 2 } })
+
+  if (file === null) {
+    throw new Error('the file should parse')
+  }
+
+  // Under ¥ the file's dollars are converted before they are matched, so a
+  // model matching the `sonnet` row is priced at 3 * 7.2, not 3.
+  const yuan = withRates(file, null, 7.2)
+
+  if (yuan === null) {
+    throw new Error('the file should merge')
+  }
+
+  expect(Math.abs((ratesFor(yuan, 'claude-sonnet-5-5')?.input ?? 0) - 21.6) < 1e-9).toBe(true)
+  expect(Math.abs((ratesFor(yuan, 'claude-haiku-9')?.input ?? 0) - 14.4) < 1e-9).toBe(true)
+
+  // A row typed in the menu is already in that currency: it wins unscaled,
+  // and one field saved over a file row keeps the other three at the file's
+  // (converted) values.
+  const menu = { models: { 'claude-sonnet-5-5': { ...ROW, input: 9 } } }
+  const merged = withRates(file, menu, 7.2)
+
+  if (merged === null) {
+    throw new Error('the menu should merge')
+  }
+
+  expect(ratesFor(merged, 'claude-sonnet-5-5')?.input).toBe(9)
+  expect(ratesFor(merged, 'claude-haiku-9')?.input).toBe(14.4)
+
+  const menuFallback = withRates(file, { fallback: { ...ROW, input: 4 } }, 7.2)
+
+  if (menuFallback === null) {
+    throw new Error('the menu fallback should merge')
+  }
+
+  expect(ratesFor(menuFallback, 'claude-haiku-9')?.input).toBe(4)
 })

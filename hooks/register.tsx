@@ -3,7 +3,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Fields, Reading, StoredPricing, Tokens } from '../types'
 import { ALL_FIELDS, readFields, sameFields } from './fields'
-import { hasRates, parsePricing, ratesFor, readRates } from './pricing'
+import { hasRates, parsePricing, ratesFor, readRates, withRates } from './pricing'
 import type { Pricing, Rates } from './pricing'
 import { addUsage, estimateTokens, legacyTable, mergeTables, priceUsage, readTable, totalsOf } from './usage'
 import { isNewer, pluginJsonUrl, repoOf } from './versions'
@@ -34,7 +34,7 @@ const EMPTY: Reading = {
 const reading = atom(
   { plugin: 'cc-statistics', key: 'reading' } as const,
   EMPTY,
-  { shape: 'reading-12' },
+  { shape: 'reading-13' },
 )
 
 // How often the row refreshes while a response streams (in chunks, so no
@@ -81,6 +81,27 @@ function turnCost(sessionUsd: number | null, turnStartUsd: number | null): numbe
   }
 
   return Math.max(0, sessionUsd - turnStartUsd)
+}
+
+// Who the row's costs are in: the ledger and `pricing.json` are US dollars,
+// which the renderer converts with `fx` under `¥`; the menu's rates are typed
+// in the chosen currency already and are shown as they are.
+function fxOf(row: Reading): number {
+  return row.currency === 'cny' ? row.exchangeRate : 1
+}
+
+// A row priced from the plugin's own rates: the figures are in the chosen
+// currency, each model's tokens at its own row's rates.
+function priceWith(row: Reading, pricing: Pricing): Reading {
+  const sessionUsd = priceUsage(row.usage, pricing)
+
+  return {
+    ...row,
+    pricedBy: 'custom' as const,
+    customUsd: sessionUsd,
+    sessionUsd,
+    turnUsd: priceUsage(row.turnUsage, pricing),
+  }
 }
 
 // The last complaint about pricing.json: the file is read again at every
@@ -489,17 +510,13 @@ async function doRestore($: EngineInterface): Promise<void> {
       model: model ?? row.model,
     }))
 
-    // With the menu's rates in force, the restored counts are priced here,
-    // each model at its own row, rather than left on the engine's ledger,
-    // which would read as dollars under the chosen symbol.
-    const active = withRates(await loadPricing($), await savedRates($))
+    // With the plugin's own rates in force, the restored counts are priced
+    // here, each model at its own row, rather than left on the engine's
+    // ledger, which would read as dollars under the chosen symbol.
+    const active = withRates(await loadPricing($), await savedRates($), fxOf(await read($, reading)))
 
     if (active !== null && hasRates(active)) {
-      await update($, reading, row => {
-        const sessionUsd = priceUsage(row.usage, active)
-
-        return { ...row, pricedBy: 'custom' as const, customUsd: sessionUsd, sessionUsd, turnUsd: 0 }
-      })
+      await update($, reading, row => priceWith(row, active))
     }
   } catch {
     // Nothing saved, or a store that cannot be read: the session starts fresh.
@@ -704,29 +721,52 @@ async function pruneEntries($: EngineInterface): Promise<void> {
   }
 }
 
-function withRates(pricing: Pricing | null, stored: StoredPricing | null): Pricing | null {
-  if (stored === null) {
-    return pricing
+// The active table this load prices at, and the file's table alone so a rate
+// typed in the band can always be merged back in over it. Kept per `register`
+// call, so two sessions in one process never price from each other's table.
+type PricingState = {
+  active: Pricing | null
+  file: Pricing | null
+}
+
+// Rebuilds the active table for the row's currency and reprices what the row
+// has already counted. The file's dollar rows move with the currency at once;
+// the ledger needs no reprice because the renderer converts it.
+async function refreshPricing($: EngineInterface, state: PricingState): Promise<void> {
+  const row = await read($, reading)
+  state.active = withRates(state.file, row.rates, fxOf(row))
+  const active = state.active
+
+  if (active !== null && hasRates(active)) {
+    if (Object.keys(row.usage).length > 0) {
+      await update($, reading, current => priceWith(current, active))
+    }
+
+    return
   }
 
-  const models = { ...(pricing?.models ?? {}), ...(stored.models ?? {}) }
-  const fallback = stored.fallback ?? pricing?.fallback
+  if (row.pricedBy === 'custom') {
+    // The last rate row went away (this menu or another session's): the
+    // engine's ledger prices the row again.
+    const usage = await $.session.usage()
+    const multiplier = active !== null ? active.multiplier : 1
+    const engineUsd = usage.cost?.usd ?? null
 
-  if (fallback === undefined && Object.keys(models).length === 0) {
-    return pricing
+    await update($, reading, current => ({
+      ...current,
+      customUsd: 0,
+      pricedBy: 'ledger' as const,
+      sessionUsd: engineUsd !== null ? engineUsd * multiplier : current.sessionUsd,
+      turnUsd: null,
+    }))
   }
-
-  return { multiplier: pricing?.multiplier ?? 1, models, fallback }
 }
 
 export const register: Register = on => {
   // The session's total when the main loop's current turn began; the module's
   // own, so a reload starts the turn's cost afresh.
   let turnStartUsd: number | null = null
-  let pricing: Pricing | null = null
-  // The file's table alone, so a rate typed in the band can always be merged
-  // back in over it.
-  let filePricing: Pricing | null = null
+  const pricingState: PricingState = { active: null, file: null }
   const warned = new Set<string>()
 
   // `$` may be spelled only at the call site, so the helper answers the line
@@ -745,7 +785,8 @@ export const register: Register = on => {
     const result = await next(e)
     const usage = await $.session.usage()
     turnStartUsd = usage.cost?.usd ?? null
-    const active = withRates(await loadPricing($), await savedRates($))
+    pricingState.file = await loadPricing($)
+    const active = withRates(pricingState.file, await savedRates($))
     const isCustom = active !== null && hasRates(active)
     // The plugin starts again on a reload and on a worker respawn, both inside
     // the same session: keep what the row already counted instead of zeroing
@@ -781,29 +822,41 @@ export const register: Register = on => {
       await update($, reading, row => (row.exchangeRate === sharedFx ? row : { ...row, exchangeRate: sharedFx }))
     }
 
+    // The shared settings are in force now: price this load's restored counts
+    // in their currency rather than the default one.
+    await refreshPricing($, pricingState)
+
     if (!syncStarted) {
       syncStarted = true
       $.clock.every(FIELD_SYNC_MS, async () => {
-        const saved = await savedFields($)
+        const [saved, rates, currency, fx] = await Promise.all([
+          savedFields($),
+          savedRates($),
+          savedCurrency($),
+          savedExchangeRate($),
+        ])
+        const row = await read($, reading)
+        const fields = saved ?? row.fields
+        const nextCurrency = currency ?? row.currency
+        const nextFx = fx ?? row.exchangeRate
 
-        if (saved !== null) {
-          await update($, reading, row => (sameFields(row.fields, saved) ? row : { ...row, fields: saved }))
+        if (sameFields(row.fields, fields)
+          && sameRates(row.rates, rates)
+          && row.currency === nextCurrency
+          && row.exchangeRate === nextFx) {
+          return
         }
 
-        const rates = await savedRates($)
-        await update($, reading, row => (sameRates(row.rates, rates) ? row : { ...row, rates }))
-
-        const currency = await savedCurrency($)
-
-        if (currency !== null) {
-          await update($, reading, row => (row.currency === currency ? row : { ...row, currency }))
-        }
-
-        const fx = await savedExchangeRate($)
-
-        if (fx !== null) {
-          await update($, reading, row => (row.exchangeRate === fx ? row : { ...row, exchangeRate: fx }))
-        }
+        await update($, reading, current => ({
+          ...current,
+          fields,
+          rates,
+          currency: nextCurrency,
+          exchangeRate: nextFx,
+        }))
+        // A rate, currency or fx another session saved reprices the row here,
+        // not at the next turn.
+        await refreshPricing($, pricingState)
       })
     }
 
@@ -858,31 +911,29 @@ export const register: Register = on => {
     // The transcript names the conversation here even when session.start ran
     // before it was there.
     void restoreReading($)
-    filePricing = await loadPricing($)
-    pricing = withRates(filePricing, (await read($, reading)).rates)
-    const active = pricing
+    pricingState.file = await loadPricing($)
+    const opening = await read($, reading)
+    pricingState.active = withRates(pricingState.file, opening.rates, fxOf(opening))
+    const active = pricingState.active
 
     if (active !== null && hasRates(active)) {
       // The plugin prices the turn's responses itself, so the row counts from
       // what it has priced, not from the engine's ledger.
       turnStartUsd = null
-      await update($, reading, row => ({
+      await update($, reading, row => priceWith({
         ...row,
         ttftMs: null,
         tps: null,
-        sessionUsd: row.sessionUsd,
-        turnUsd: 0,
         turnUsage: {},
         // The turn's first request is about to leave: the row waits, not dashes.
         isStreaming: true,
-        pricedBy: 'custom' as const,
-      }))
+      }, active))
 
       return result
     }
 
     const usage = await $.session.usage()
-    const pricedBy: Reading['pricedBy'] = active !== null && active.multiplier !== 1 ? 'custom' : 'ledger'
+    // A multiplier alone still scales the engine's ledger, which is dollars.
     turnStartUsd = usage.cost?.usd ?? null
     await update($, reading, row => ({
       ...row,
@@ -892,7 +943,7 @@ export const register: Register = on => {
       turnUsd: null,
       turnUsage: {},
       isStreaming: true,
-      pricedBy,
+      pricedBy: 'ledger' as const,
     }))
 
     return result
@@ -912,126 +963,122 @@ export const register: Register = on => {
     let settled = false
 
     const stream = next(e)
-    for await (const chunk of stream) {
-      const isOutput = chunk.kind === 'text'
-        || chunk.kind === 'thinking'
-        || chunk.kind === 'tool'
-        || chunk.kind === 'input'
+    try {
+      for await (const chunk of stream) {
+        const isOutput = chunk.kind === 'text'
+          || chunk.kind === 'thinking'
+          || chunk.kind === 'tool'
+          || chunk.kind === 'input'
 
-      if (chunk.kind === 'text' || chunk.kind === 'thinking') {
-        estimated += estimateTokens(chunk.text)
-      } else if (chunk.kind === 'input') {
-        estimated += estimateTokens(chunk.json)
-      }
+        if (chunk.kind === 'text' || chunk.kind === 'thinking') {
+          estimated += estimateTokens(chunk.text)
+        } else if (chunk.kind === 'input') {
+          estimated += estimateTokens(chunk.json)
+        }
 
-      if (isOutput) {
-        chunks += 1
+        if (isOutput) {
+          chunks += 1
 
-        if (firstAt === null) {
-          firstAt = await $.clock.now()
-          const ttftMs = firstAt - sentAt
-          await update($, reading, row => ({ ...row, ttftMs, isStreaming: true }))
-        } else if (chunks % LIVE_EVERY === 0) {
-          // A live estimate: weighted characters over the stream's elapsed
-          // time, which the stop chunk's counted tokens replace.
-          const elapsedMs = (await $.clock.now()) - firstAt
+          if (firstAt === null) {
+            firstAt = await $.clock.now()
+            const ttftMs = firstAt - sentAt
+            await update($, reading, row => ({ ...row, ttftMs, isStreaming: true }))
+          } else if (chunks % LIVE_EVERY === 0) {
+            // A live estimate: weighted characters over the stream's elapsed
+            // time, which the stop chunk's counted tokens replace.
+            const elapsedMs = (await $.clock.now()) - firstAt
 
-          if (elapsedMs >= 400) {
-            const tps = estimated / (elapsedMs / 1000)
-            await update($, reading, row => ({ ...row, tps, isStreaming: true }))
+            if (elapsedMs >= 400) {
+              const tps = estimated / (elapsedMs / 1000)
+              await update($, reading, row => ({ ...row, tps, isStreaming: true }))
+            }
           }
         }
-      }
 
-      if (chunk.kind === 'stop') {
-        const stoppedAt = await $.clock.now()
-        const usage = chunk.usage
-        const outputTokens = usage?.output_tokens ?? null
-        const windowMs = stoppedAt - (firstAt ?? sentAt)
-        const tps = outputTokens !== null && windowMs > 0
-          ? outputTokens / (windowMs / 1000)
-          : null
-        const ttftMs = firstAt === null ? null : firstAt - sentAt
-        const active = pricing
-
-        if (active !== null && hasRates(active)) {
-          // Priced here at the person's own rates, each model at its own row.
-          const note = usage !== null && ratesFor(active, usage.model) === null
-            ? unpricedNote(usage.model)
+        if (chunk.kind === 'stop') {
+          const stoppedAt = await $.clock.now()
+          const usage = chunk.usage
+          const outputTokens = usage?.output_tokens ?? null
+          const windowMs = stoppedAt - (firstAt ?? sentAt)
+          const tps = outputTokens !== null && windowMs > 0
+            ? outputTokens / (windowMs / 1000)
             : null
+          const ttftMs = firstAt === null ? null : firstAt - sentAt
+          const active = pricingState.active
 
-          if (note !== null) {
-            $.ui.log(note)
-          }
+          if (active !== null && hasRates(active)) {
+            // Priced here at the person's own rates, each model at its own row.
+            const note = usage !== null && ratesFor(active, usage.model) === null
+              ? unpricedNote(usage.model)
+              : null
 
-          // The costs follow the tokens at each model's rates, so a reprice
-          // (a saved rate, a restore) can never leave them behind.
-          await update($, reading, row => {
-            const sessionUsage = usage === null ? row.usage : addUsage(row.usage, usage)
-            const turnUsage = usage === null ? row.turnUsage : addUsage(row.turnUsage, usage)
-            const sessionUsd = priceUsage(sessionUsage, active)
+            if (note !== null) {
+              $.ui.log(note)
+            }
 
-            return {
+            // The costs follow the tokens at each model's rates, so a reprice
+            // (a saved rate, a restore) can never leave them behind.
+            await update($, reading, row => priceWith({
               ...row,
               ttftMs: row.ttftMs ?? ttftMs,
               tps,
               isStreaming: false,
-              usage: sessionUsage,
-              turnUsage,
+              usage: usage === null ? row.usage : addUsage(row.usage, usage),
+              turnUsage: usage === null ? row.turnUsage : addUsage(row.turnUsage, usage),
               model: usage === null ? row.model : usage.model,
-              customUsd: sessionUsd,
-              sessionUsd,
-              turnUsd: priceUsage(turnUsage, active),
-              pricedBy: 'custom' as const,
-            }
-          })
-          void persistReading($)
-        } else {
-          // The engine's ledger, scaled when the file names a multiplier.
-          const session = await $.session.usage()
-          const engineUsd = session.cost?.usd ?? null
-          const multiplier = active !== null ? active.multiplier : 1
-          const sessionUsd = engineUsd !== null ? engineUsd * multiplier : null
-          const delta = turnCost(engineUsd, turnStartUsd)
-          const turnUsd = delta !== null ? delta * multiplier : null
+            }, active))
+            void persistReading($)
+          } else {
+            // The engine's ledger, scaled when the file names a multiplier.
+            const session = await $.session.usage()
+            const engineUsd = session.cost?.usd ?? null
+            const multiplier = active !== null ? active.multiplier : 1
+            const sessionUsd = engineUsd !== null ? engineUsd * multiplier : null
+            const delta = turnCost(engineUsd, turnStartUsd)
+            const turnUsd = delta !== null ? delta * multiplier : null
 
-          await update($, reading, row => ({
-            ...row,
-            ttftMs: row.ttftMs ?? ttftMs,
-            tps,
-            isStreaming: false,
-            usage: usage === null ? row.usage : addUsage(row.usage, usage),
-            turnUsage: usage === null ? row.turnUsage : addUsage(row.turnUsage, usage),
-            model: usage === null ? row.model : usage.model,
-            sessionUsd: sessionUsd ?? row.sessionUsd,
-            turnUsd,
-            pricedBy: (multiplier !== 1 ? 'custom' : 'ledger') as Reading['pricedBy'],
-          }))
-          void persistReading($)
+            await update($, reading, row => ({
+              ...row,
+              ttftMs: row.ttftMs ?? ttftMs,
+              tps,
+              isStreaming: false,
+              usage: usage === null ? row.usage : addUsage(row.usage, usage),
+              turnUsage: usage === null ? row.turnUsage : addUsage(row.turnUsage, usage),
+              model: usage === null ? row.model : usage.model,
+              sessionUsd: sessionUsd ?? row.sessionUsd,
+              turnUsd,
+              // A multiplier alone still scales the engine's ledger, which is
+              // dollars: the renderer converts it like any ledger figure.
+              pricedBy: 'ledger' as const,
+            }))
+            void persistReading($)
+          }
+
+          settled = true
         }
 
-        settled = true
+        yield chunk
       }
-
-      yield chunk
+    } finally {
+      // A stream that throws (or is cut off) must not leave the row waiting on
+      // a response that will never finish.
+      if (!settled) {
+        await update($, reading, row => ({
+          ...row,
+          ttftMs: firstAt === null ? row.ttftMs : firstAt - sentAt,
+          isStreaming: false,
+        }))
+      }
     }
 
     const result = await stream.result
-
-    if (!settled) {
-      await update($, reading, row => ({
-        ...row,
-        ttftMs: firstAt === null ? row.ttftMs : firstAt - sentAt,
-        isStreaming: false,
-      }))
-    }
 
     return result
   })
 
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
-    const active = pricing
+    const active = pricingState.active
 
     // A subagent's own requests are not watched as steps here, so its summed
     // usage is added whole; the main loop's steps already counted themselves.
@@ -1046,21 +1093,11 @@ export const register: Register = on => {
             $.ui.log(note)
           }
 
-          await update($, reading, row => {
-            const sessionUsage = addUsage(row.usage, usage)
-            const turnUsage = addUsage(row.turnUsage, usage)
-            const sessionUsd = priceUsage(sessionUsage, active)
-
-            return {
-              ...row,
-              usage: sessionUsage,
-              turnUsage,
-              customUsd: sessionUsd,
-              sessionUsd,
-              turnUsd: priceUsage(turnUsage, active),
-              pricedBy: 'custom' as const,
-            }
-          })
+          await update($, reading, row => priceWith({
+            ...row,
+            usage: addUsage(row.usage, usage),
+            turnUsage: addUsage(row.turnUsage, usage),
+          }, active))
           void persistReading($)
         } else {
           await update($, reading, row => ({ ...row, usage: addUsage(row.usage, usage) }))
@@ -1088,7 +1125,8 @@ export const register: Register = on => {
       sessionUsd: sessionUsd ?? row.sessionUsd,
       turnUsd,
       isStreaming: false,
-      pricedBy: (multiplier !== 1 ? 'custom' : 'ledger') as Reading['pricedBy'],
+      // Even scaled by a multiplier, the ledger's figures are dollars.
+      pricedBy: 'ledger' as const,
     }))
 
     return result
@@ -1198,9 +1236,15 @@ export const register: Register = on => {
         return
       }
 
+      // Start from the row actually in force for this model — the file's
+      // matching row or fallback included, not just the fallback — so editing
+      // one field never zeroes the other three. Menu rows are already in the
+      // chosen currency; the file's are scaled into it here.
+      const effective = withRates(pricingState.file, row0.rates, fxOf(row0))
+      const base = effective === null ? null : ratesFor(effective, model)
       const stored: StoredPricing = { ...(row0.rates ?? {}) }
       const models = { ...(stored.models ?? {}) }
-      const rates: Rates = { ...(models[model] ?? stored.fallback ?? pricing?.fallback ?? ZERO_RATES) }
+      const rates: Rates = { ...(base ?? ZERO_RATES) }
       rates[name] = value
       models[model] = rates
       const entry: StoredPricing = { ...stored, models }
@@ -1212,8 +1256,8 @@ export const register: Register = on => {
         return { ...row, rates: entry, drafts }
       })
       void saveRates($, entry)
-      pricing = withRates(filePricing, entry)
-      const active = pricing
+      pricingState.active = withRates(pricingState.file, entry, fxOf(row0))
+      const active = pricingState.active
 
       if (active === null) {
         return
@@ -1221,17 +1265,7 @@ export const register: Register = on => {
 
       // The row reprices what it already counted, each model at its own row's
       // rates — the model just edited and every other one alike.
-      await update($, reading, row => {
-        const sessionUsd = priceUsage(row.usage, active)
-
-        return {
-          ...row,
-          pricedBy: 'custom' as const,
-          customUsd: sessionUsd,
-          sessionUsd,
-          turnUsd: priceUsage(row.turnUsage, active),
-        }
-      })
+      await update($, reading, row => priceWith(row, active))
     }
 
     // Every keystroke lands here, so a redraw from the streaming turn cannot
@@ -1243,6 +1277,9 @@ export const register: Register = on => {
     const setCurrency = async (value: 'usd' | 'cny'): Promise<void> => {
       await update($, reading, row => ({ ...row, currency: value }))
       void saveCurrency($, value)
+      // The file's dollar rows move with the symbol, so the counts are priced
+      // again at once; the ledger needs no reprice, the renderer converts it.
+      await refreshPricing($, pricingState)
     }
 
     const setFxDraft = async (text: string): Promise<void> => {
@@ -1266,6 +1303,8 @@ export const register: Register = on => {
         return { ...row, exchangeRate: value, drafts }
       })
       void saveExchangeRate($, value)
+      // The file's rows are converted at the new rate; reprice them now.
+      await refreshPricing($, pricingState)
     }
 
     // Drop every rate typed in the band: pricing.json takes over again, or the
@@ -1278,45 +1317,21 @@ export const register: Register = on => {
         // A store that refuses still leaves this session's row reverted.
       }
 
-      pricing = filePricing
-      const active = pricing
       await update($, reading, row => ({ ...row, rates: null, drafts: {} }))
-
-      if (active !== null && hasRates(active)) {
-        await update($, reading, row => {
-          const sessionUsd = priceUsage(row.usage, active)
-
-          return {
-            ...row,
-            pricedBy: 'custom' as const,
-            customUsd: sessionUsd,
-            sessionUsd,
-            turnUsd: priceUsage(row.turnUsage, active),
-          }
-        })
-      } else {
-        const usage = await $.session.usage()
-        const multiplier = active !== null ? active.multiplier : 1
-        const engineUsd = usage.cost?.usd ?? null
-
-        await update($, reading, row => ({
-          ...row,
-          customUsd: 0,
-          sessionUsd: engineUsd !== null ? engineUsd * multiplier : row.sessionUsd,
-          turnUsd: null,
-          pricedBy: (multiplier !== 1 ? 'custom' : 'ledger') as Reading['pricedBy'],
-        }))
-      }
-
+      // The file may have changed since the last turn; take its current table
+      // and price whatever it (or the ledger) now says.
+      pricingState.file = await loadPricing($)
+      await refreshPricing($, pricingState)
       void persistReading($)
     }
 
-    // The field shows the rate in force for this model: its own row, else the
-    // fallback the costs are being priced at.
-    const inForce = (row.model === null ? undefined : row.rates?.models?.[row.model])
-      ?? row.rates?.fallback
-      ?? pricing?.fallback
-      ?? null
+    // The field shows the rate actually in force for this model, matched the
+    // same way the costs are: the menu's own row for it, else the file's
+    // matching row (scaled into the chosen currency), else a fallback.
+    const effective = withRates(pricingState.file, row.rates, fxOf(row))
+    const inForce = row.model === null || effective === null
+      ? null
+      : ratesFor(effective, row.model)
     const rateText = (name: keyof Rates): string => {
       const draft = row.drafts[name]
 

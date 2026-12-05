@@ -27,7 +27,7 @@ The `☰` button on the left opens a panel with four rows.
 
 **Readings** — six switches (`✓ ttft`, `· tps`, …). A hidden reading draws nothing at all. The choice is global: every session reads it back within a few seconds of a change.
 
-**Currency and model** — `$` or `¥` sets the symbol on `turn` and `session` immediately, and the unit of the rate fields beside it. With `¥`, an `fx` field (yuan per US dollar, default 7.2) converts the engine's ledger figures; custom rates are already typed in the chosen currency and pass through. The name after them is the model that last answered; its rates are edited for that model. `reset rates` drops every rate typed in the band, so `pricing.json` or the engine's ledger prices again.
+**Currency and model** — `$` or `¥` sets the symbol on `turn` and `session` immediately, and the unit of the rate fields beside it. With `¥`, an `fx` field (yuan per US dollar, default 7.2) converts the engine's ledger figures and `pricing.json`'s dollar rates; rates typed in the menu are already in the chosen currency and pass through. The name after them is the model that last answered; its rates are edited for that model. `reset rates` drops every rate typed in the band, so `pricing.json` or the engine's ledger prices again.
 
 **Rates** — four fields (`input`, `output`, `cacheRead`, `cacheWrite`), in the chosen currency per million tokens. Type a value and press Enter to save it.
 
@@ -91,7 +91,7 @@ The `update` button decides in two ways: a folder install compares the folder's 
 }
 ```
 
-- Values are per million tokens; `cacheWrite` covers both cache lifetimes.
+- Values are US dollars per million tokens; under `¥` they are converted at the menu's `fx` rate. `cacheWrite` covers both cache lifetimes.
 - A model is matched by exact id, then by the longest key the id contains, then by `fallback`; an unmatched model is priced at zero, with one log line.
 - `multiplier` scales every figure. With only a multiplier, the engine's ledger is scaled instead.
 - The file is read at the start of every turn, so an edit lands on the next turn.

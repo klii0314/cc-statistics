@@ -1,3 +1,5 @@
+import type { StoredPricing } from '../types'
+
 /**
  * What one model is billed at, in US dollars per million tokens.
  */
@@ -132,4 +134,59 @@ export function costOf(rates: Rates, usage: UsageCounts, multiplier: number): nu
     + usage.cache_creation_input_tokens * rates.cacheWrite
 
   return (perMillion / 1_000_000) * multiplier
+}
+
+function scaleRates(rates: Rates, factor: number): Rates {
+  if (factor === 1) {
+    return rates
+  }
+
+  return {
+    input: rates.input * factor,
+    output: rates.output * factor,
+    cacheRead: rates.cacheRead * factor,
+    cacheWrite: rates.cacheWrite * factor,
+  }
+}
+
+// The file's rows are US dollars, so they are scaled into the row's currency
+// before the menu's own rows (already in that currency) are laid over them.
+function inCurrency(pricing: Pricing | null, factor: number): Pricing | null {
+  if (pricing === null || factor === 1) {
+    return pricing
+  }
+
+  const models: Record<string, Rates> = {}
+
+  for (const [model, rates] of Object.entries(pricing.models)) {
+    models[model] = scaleRates(rates, factor)
+  }
+
+  return {
+    multiplier: pricing.multiplier,
+    models,
+    fallback: pricing.fallback === undefined ? undefined : scaleRates(pricing.fallback, factor),
+  }
+}
+
+/**
+ * The rows actually in force: the menu's stored rows laid over the file's,
+ * with the file's dollar rows scaled into `factor` first. A stored model row
+ * wins over the file's matching row; a stored fallback wins over the file's.
+ */
+export function withRates(pricing: Pricing | null, stored: StoredPricing | null, factor = 1): Pricing | null {
+  const file = inCurrency(pricing, factor)
+
+  if (stored === null) {
+    return file
+  }
+
+  const models = { ...(file?.models ?? {}), ...(stored.models ?? {}) }
+  const fallback = stored.fallback ?? file?.fallback
+
+  if (fallback === undefined && Object.keys(models).length === 0) {
+    return file
+  }
+
+  return { multiplier: file?.multiplier ?? 1, models, fallback }
 }

@@ -23,11 +23,11 @@ TTFT 1.24s   TPS 52.3 token/s   tokens 1.54M   cache 88.40%   turn $0.0042   ses
 
 ## The menu
 
-The `☰` button on the left opens a panel with four rows.
+The `☰` button on the left opens a panel with the readings, the currency and model, a per-model summary and the rate fields.
 
 **Readings** — six switches (`✓ ttft`, `· tps`, …). A hidden reading draws nothing at all. The choice is global: every session reads it back within a few seconds of a change.
 
-**Currency and model** — `$` or `¥` sets the symbol on `turn` and `session` immediately, and the unit of the rate fields beside it. With `¥`, an `fx` field (yuan per US dollar, default 7.2) converts the engine's ledger figures and `pricing.json`'s dollar rates; rates typed in the menu are already in the chosen currency and pass through. The name after them is the model that last answered; its rates are edited for that model. `reset rates` drops every rate typed in the band, so `pricing.json` or the engine's ledger prices again.
+**Currency and model** — `$` or `¥` sets the symbol on `turn` and `session` immediately, and the unit of the rate fields beside it. With `¥`, an `fx` field (yuan per US dollar, default 7.2) converts the engine's ledger figures and `pricing.json`'s rates; rates typed in the menu are already in the chosen currency and pass through. The name after them is the model that last answered; press `⟳` to cycle through every model this session has answered over, and the rate fields follow that model. `reset rates` drops every rate typed in the band, so `pricing.json` or the engine's ledger prices again.
 
 **Rates** — four fields (`input`, `output`, `cacheRead`, `cacheWrite`), in the chosen currency per million tokens. Type a value and press Enter to save it.
 
@@ -36,7 +36,9 @@ The `☰` button on the left opens a panel with four rows.
 - A rate is bound to the model shown. Pricing matches each response's `usage.model`: the exact id first, then the longest key the id contains (`sonnet` in `claude-sonnet-5-5-20260101`), then the fallback row.
 - Rates, like the switches, live in the plugin's `$.store` and are shared across sessions.
 
-**Update** — at the row's right end, `update <version>` appears only when a newer version is installed or published. It runs `claude plugin update cc-statistics` and says how it went; press `/reload-plugins` afterwards.
+**By model** — one line per model that answered, with the tokens it moved and, when the plugin's own rates price the responses, its share of the cost; under the engine's ledger only the tokens are known per model. The busiest model comes first.
+
+**Update** — at the row's right end, `update <version>` appears only when a newer version is installed or published. It runs `claude plugin update cc-statistics`, reads `updating…` while it works, and says how it went; press `/reload-plugins` afterwards.
 
 ## Install
 
@@ -83,6 +85,7 @@ The `update` button decides in two ways: a folder install compares the folder's 
 
 ```json
 {
+  "currency": "usd",
   "multiplier": 1,
   "models": {
     "claude-sonnet-4-5": { "input": 1, "output": 5, "cacheRead": 0.1, "cacheWrite": 1.25 }
@@ -91,7 +94,7 @@ The `update` button decides in two ways: a folder install compares the folder's 
 }
 ```
 
-- Values are US dollars per million tokens; under `¥` they are converted at the menu's `fx` rate. `cacheWrite` covers both cache lifetimes.
+- Values are in the file's `currency` per million tokens — `"usd"` when it does not say, or `"cny"` — and the band converts them into the chosen `$`/`¥` at the menu's `fx` rate. `cacheWrite` covers both cache lifetimes.
 - A model is matched by exact id, then by the longest key the id contains, then by `fallback`; an unmatched model is priced at zero, with one log line.
 - `multiplier` scales every figure. With only a multiplier, the engine's ledger is scaled instead.
 - The file is read at the start of every turn, so an edit lands on the next turn.

@@ -506,3 +506,43 @@ test('an entry untouched for a month is pruned', async ($, on) => {
 
   expect(log.get('reading:deadbeef')).toBeUndefined()
 })
+
+test('a pricing.json in yuan converts to dollars when $ is chosen', async ($, on) => {
+  const { clock } = world(on, { entries: { rates: null } })
+  on('fs.exists', () => ({ value: true }))
+  on('fs.read', () => ({
+    value: JSON.stringify({
+      currency: 'cny',
+      models: { sonnet: { input: 7.2, output: 7.2, cacheRead: 7.2, cacheWrite: 7.2 } },
+    }),
+  }))
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  // 7.2 CNY per million at 7.2 CNY/USD is $1.00.
+  expect(await shown($, /\$1\.00/)).toBe('$1.00')
+})
+
+test('the model button cycles among the models that answered', async ($, on) => {
+  const { clock } = world(on)
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-opus-5-5')
+  await step($, 't1', 1, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await ui.press({ key: 'more' })
+  await ui.press({ key: 'model' })
+
+  // The last response chose sonnet; one press moves to opus.
+  expect((await ui.find({ type: 'Text', text: /· \/ 1M tokens/ }))?.text)
+    .toBe('claude-opus-5-5 · / 1M tokens')
+  await ui.unmount()
+})

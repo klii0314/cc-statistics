@@ -5,7 +5,7 @@ import type { Fields, Rates, StoredPricing, Tokens } from '../types'
 import { sameFields } from './fields'
 import { hashText, ownerDigest, readOwner, sameOwner } from './keys'
 import type { Owner } from './keys'
-import { hasRates, ratesFor, withRates } from './pricing'
+import { costOf, factorFor, hasRates, ratesFor, withRates } from './pricing'
 import type { Pricing } from './pricing'
 import { loadPricing } from './pricing-file'
 import {
@@ -24,7 +24,6 @@ import {
 import {
   count,
   EMPTY,
-  fxOf,
   money,
   percent,
   priceWith,
@@ -259,7 +258,9 @@ async function doRestore($: EngineInterface): Promise<void> {
     // With the plugin's own rates in force, the restored counts are priced
     // here, each model at its own row, rather than left on the engine's
     // ledger, which would read as dollars under the chosen symbol.
-    const active = withRates(await loadPricing($), await savedRates($), fxOf(await read($, reading)))
+    const rowNow = await read($, reading)
+    const file = await loadPricing($)
+    const active = withRates(file, await savedRates($), factorFor(file, rowNow.currency, rowNow.exchangeRate))
 
     if (active !== null && hasRates(active)) {
       await update($, reading, row => priceWith(row, active))
@@ -400,7 +401,7 @@ type PricingState = {
 // the ledger needs no reprice because the renderer converts it.
 async function refreshPricing($: EngineInterface, state: PricingState): Promise<void> {
   const row = await read($, reading)
-  state.active = withRates(state.file, row.rates, fxOf(row))
+  state.active = withRates(state.file, row.rates, factorFor(state.file, row.currency, row.exchangeRate))
   const active = state.active
 
   if (active !== null && hasRates(active)) {
@@ -562,7 +563,11 @@ export const register: Register = on => {
     void restoreReading($)
     pricingState.file = await loadPricing($)
     const opening = await read($, reading)
-    pricingState.active = withRates(pricingState.file, opening.rates, fxOf(opening))
+    pricingState.active = withRates(
+      pricingState.file,
+      opening.rates,
+      factorFor(pricingState.file, opening.currency, opening.exchangeRate),
+    )
     const active = pricingState.active
 
     if (active !== null && hasRates(active)) {
@@ -806,10 +811,39 @@ export const register: Register = on => {
     const turn = row.turnUsd !== null ? money(row.turnUsd * fx, symbol) : '—'
     const session = row.sessionUsd !== null ? money(row.sessionUsd * fx, symbol) : '—'
 
+    // The rows in force for this currency, the menu's own laid over the file's.
+    const effective = withRates(
+      pricingState.file,
+      row.rates,
+      factorFor(pricingState.file, row.currency, row.exchangeRate),
+    )
+    // What each model has moved and, when the plugin prices the responses,
+    // what it cost. Sorted by tokens so the busiest models read first.
+    const byModel = Object.entries(row.usage)
+      .map(([name, counts]) => {
+        const totals = totalsOf({ [name]: counts })
+        const rates = effective === null ? null : ratesFor(effective, name)
+        const cost = row.pricedBy !== 'custom' || effective === null || rates === null
+          ? null
+          : costOf(rates, counts, effective.multiplier)
+
+        return { name, tokens: totals.input + totals.output, cost }
+      })
+      .sort((a, b) => b.tokens - a.tokens)
+
     // The band's one action: pull the installed plugin's next version, then
     // say how it lands. A folder install reads its folder, so this is mostly
     // a no-op there; a marketplace install fetches the new copy.
     const runUpdate = async (): Promise<void> => {
+      const current = await read($, reading)
+
+      if (current.isUpdating) {
+        return
+      }
+
+      // The button says what it is doing until the CLI answers.
+      await update($, reading, r => ({ ...r, isUpdating: true }))
+
       try {
         const result = await $.process.run(
           ['claude', 'plugin', 'update', $.plugin.name],
@@ -836,13 +870,21 @@ export const register: Register = on => {
           : `Update failed: ${line ?? `exit ${result.exitCode}`}`)
       } catch (error) {
         $.ui.toast(`Cannot run claude: ${error instanceof Error ? error.message : String(error)}`)
+      } finally {
+        await update($, reading, r => (r.isUpdating ? { ...r, isUpdating: false } : r))
       }
     }
 
     // No newer version, no button: the slot keeps a blank Text so the tree's
     // shape does not change.
     const action = row.updateVersion !== null
-      ? <Button key="update" label={`update ${row.updateVersion}`} onPress={runUpdate} />
+      ? (
+        <Button
+          key="update"
+          label={row.isUpdating ? 'updating…' : `update ${row.updateVersion}`}
+          onPress={runUpdate}
+        />
+      )
       : <Text> </Text>
 
     // The menu on the left turns each reading on or off. A hidden reading
@@ -862,6 +904,28 @@ export const register: Register = on => {
       })
       // The other sessions read this key back on their own clock.
       void saveFields($, written.fields)
+    }
+
+    // The menu edits one model's rates at a time. A response sets the model it
+    // saw; the ⟳ button walks the models this session has answered over.
+    const cycleModel = async (): Promise<void> => {
+      const current = await read($, reading)
+      const models = Object.keys(current.usage)
+
+      if (current.model !== null && !models.includes(current.model)) {
+        models.unshift(current.model)
+      }
+
+      if (models.length === 0) {
+        $.ui.toast('No model yet — send a message first')
+
+        return
+      }
+
+      const at = current.model === null ? -1 : models.indexOf(current.model)
+      const chosen = models[(at + 1) % models.length] ?? null
+
+      await update($, reading, row => ({ ...row, model: chosen, drafts: {} }))
     }
 
     // A rate typed here becomes this session's fallback row at once, and the
@@ -891,7 +955,11 @@ export const register: Register = on => {
       // matching row or fallback included, not just the fallback — so editing
       // one field never zeroes the other three. Menu rows are already in the
       // chosen currency; the file's are scaled into it here.
-      const effective = withRates(pricingState.file, row0.rates, fxOf(row0))
+      const effective = withRates(
+        pricingState.file,
+        row0.rates,
+        factorFor(pricingState.file, row0.currency, row0.exchangeRate),
+      )
       const base = effective === null ? null : ratesFor(effective, model)
       const stored: StoredPricing = { ...(row0.rates ?? {}) }
       const models = { ...(stored.models ?? {}) }
@@ -907,7 +975,11 @@ export const register: Register = on => {
         return { ...row, rates: entry, drafts }
       })
       void saveRates($, entry)
-      pricingState.active = withRates(pricingState.file, entry, fxOf(row0))
+      pricingState.active = withRates(
+        pricingState.file,
+        entry,
+        factorFor(pricingState.file, row0.currency, row0.exchangeRate),
+      )
       const active = pricingState.active
 
       if (active === null) {
@@ -974,7 +1046,6 @@ export const register: Register = on => {
     // The field shows the rate actually in force for this model, matched the
     // same way the costs are: the menu's own row for it, else the file's
     // matching row (scaled into the chosen currency), else a fallback.
-    const effective = withRates(pricingState.file, row.rates, fxOf(row))
     const inForce = row.model === null || effective === null
       ? null
       : ratesFor(effective, row.model)
@@ -1014,6 +1085,7 @@ export const register: Register = on => {
           <Text dimColor>
             {`${row.model === null ? '—' : (row.model.length > 24 ? `${row.model.slice(0, 23)}…` : row.model)} · / 1M tokens`}
           </Text>
+          <Button key="model" label="⟳" onPress={() => void cycleModel()} />
           {row.currency === 'cny' ? <Text dimColor>fx</Text> : <Text> </Text>}
           {row.currency === 'cny'
             ? (
@@ -1026,6 +1098,16 @@ export const register: Register = on => {
             )
             : <Text> </Text>}
           <Button key="reset-rates" label="reset rates" onPress={() => void resetRates()} />
+        </Box>
+        <Box flexDirection="column" paddingX={1}>
+          <Text dimColor>by model</Text>
+          {byModel.length === 0
+            ? <Text dimColor>—</Text>
+            : byModel.map(entry => (
+              <Text key={`m-${entry.name}`} dimColor>
+                {`${entry.name}  ${count(entry.tokens)}${entry.cost === null ? '' : `  ${money(entry.cost, symbol)}`}`}
+              </Text>
+            ))}
         </Box>
         <Box gap="xs" paddingX={1}>
           <Box width={12}><Text dimColor>input</Text></Box>

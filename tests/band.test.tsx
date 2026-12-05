@@ -28,6 +28,7 @@ const READING = {
   pricedBy: 'ledger',
   customUsd: 0,
   updateVersion: '0.5.3',
+  isUpdating: false,
   fields: { ttft: true, tps: true, tokens: true, cache: true, turn: true, session: true },
   isMenuOpen: false,
   rates: null,
@@ -292,5 +293,65 @@ test('a survey holds the band', async $ => {
   })
 
   expect(await ui.find({ type: 'Text', text: /TTFT/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the menu lists what each model moved and cost', async ($, on) => {
+  on('state.get', () => ({
+    value: {
+      value: {
+        shape: READING_SHAPE,
+        value: {
+          ...READING,
+          isMenuOpen: true,
+          pricedBy: 'custom',
+          rates: {
+            models: {
+              'claude-sonnet-5-5': { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+              'claude-opus-5-5': { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+            },
+          },
+          usage: {
+            'claude-sonnet-5-5': {
+              input_tokens: 1_000_000,
+              output_tokens: 0,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+            },
+            'claude-opus-5-5': {
+              input_tokens: 2_000_000,
+              output_tokens: 0,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+            },
+          },
+        },
+      },
+      version: 1,
+    },
+  }))
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect((await ui.find({ type: 'Text', text: /^by model$/ }))?.text).toBe('by model')
+  expect((await ui.find({ type: 'Text', text: /claude-opus-5-5 {2}2\.00M {2}\$10\.00/ }))?.text)
+    .toBe('claude-opus-5-5  2.00M  $10.00')
+  expect((await ui.find({ type: 'Text', text: /claude-sonnet-5-5 {2}1\.00M {2}\$3\.00/ }))?.text)
+    .toBe('claude-sonnet-5-5  1.00M  $3.00')
+  await ui.unmount()
+})
+
+test('the update button says it is working', async ($, on) => {
+  on('state.get', () => ({
+    value: {
+      value: { shape: READING_SHAPE, value: { ...READING, isUpdating: true } },
+      version: 1,
+    },
+  }))
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  const button = await ui.find({ type: 'Button', key: 'update' })
+
+  expect((button as { props?: { label?: string } } | undefined)?.props?.label).toBe('updating…')
   await ui.unmount()
 })

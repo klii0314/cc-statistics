@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.0 — 2026-12-05
+
+- Cycle the model whose rates the menu edits through every model the session
+  has answered over.
+- A per-model line in the menu: tokens moved, and each model's share of the
+  cost when the plugin's own rates price the responses.
+- `pricing.json` may declare its `currency` (`usd` by default, or `cny`); the
+  band converts either way using the menu's fx rate.
+- The update button reads `updating…` while the CLI runs.
+
 ## 0.10.3 — 2026-12-05
 
 - Internal only: the hook module is split into `reading`, `keys`, `prefs`,

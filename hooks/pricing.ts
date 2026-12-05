@@ -14,6 +14,11 @@ export type Pricing = {
   models: Record<string, Rates>
   /** The row a model no key matches is priced at. */
   fallback?: Rates
+  /**
+   * The unit the file's rows are written in. Absent means US dollars, the
+   * historical reading; the band converts them into the chosen currency.
+   */
+  currency?: 'usd' | 'cny'
 }
 
 function isRate(value: unknown): value is number {
@@ -73,8 +78,9 @@ export function parsePricing(raw: unknown): Pricing | null {
   }
 
   const fallback = readRates(file.fallback) ?? undefined
+  const currency = file.currency === 'cny' ? 'cny' : 'usd'
 
-  return { multiplier, models, fallback }
+  return { multiplier, models, fallback, currency }
 }
 
 /** Whether the file prices responses itself, rather than scaling the ledger. */
@@ -120,6 +126,28 @@ export function costOf(rates: Rates, usage: UsageCounts, multiplier: number): nu
     + usage.cache_creation_input_tokens * rates.cacheWrite
 
   return (perMillion / 1_000_000) * multiplier
+}
+
+/**
+ * The multiplier that turns the file's rows into `display` currency. The
+ * menu's rows are already in that currency; only the file's are converted.
+ */
+export function factorFor(
+  pricing: Pricing | null,
+  display: 'usd' | 'cny',
+  exchangeRate: number,
+): number {
+  if (pricing === null) {
+    return 1
+  }
+
+  const file = pricing.currency ?? 'usd'
+
+  if (file === display) {
+    return 1
+  }
+
+  return file === 'usd' ? exchangeRate : 1 / exchangeRate
 }
 
 function scaleRates(rates: Rates, factor: number): Rates {

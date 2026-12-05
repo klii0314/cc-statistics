@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { costOf, hasRates, parsePricing, ratesFor, withRates } from '../hooks/pricing'
+import { costOf, factorFor, hasRates, parsePricing, ratesFor, withRates } from '../hooks/pricing'
 
 const ROW = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }
 
@@ -130,4 +130,26 @@ test('the file\'s rows scale into the chosen currency, the menu\'s rows do not',
   }
 
   expect(ratesFor(menuFallback, 'claude-haiku-9')?.input).toBe(4)
+})
+
+test('a file declares its currency, and the factor converts both ways', () => {
+  const usd = parsePricing({ models: { sonnet: ROW } })
+  const yuan = parsePricing({ currency: 'cny', models: { sonnet: ROW } })
+
+  if (usd === null || yuan === null) {
+    throw new Error('both files should parse')
+  }
+
+  expect(usd.currency).toBe('usd')
+  expect(yuan.currency).toBe('cny')
+  expect(factorFor(usd, 'cny', 7.2)).toBe(7.2)
+  expect(factorFor(yuan, 'usd', 7.2)).toBe(1 / 7.2)
+  expect(factorFor(yuan, 'cny', 7.2)).toBe(1)
+  expect(factorFor(usd, 'usd', 7.2)).toBe(1)
+  expect(factorFor(null, 'cny', 7.2)).toBe(1)
+
+  const inDollars = withRates(yuan, null, factorFor(yuan, 'usd', 7.2))
+  const charged = inDollars === null ? null : ratesFor(inDollars, 'claude-sonnet-5-5')
+
+  expect(Math.abs((charged?.input ?? 0) - 3 / 7.2) < 1e-9).toBe(true)
 })

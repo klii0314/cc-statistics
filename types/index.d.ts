@@ -41,6 +41,8 @@ export type Reading = {
    * null when the installed copy is the one on disk.
    */
   updateVersion: string | null
+  /** True while `claude plugin update` runs from the band's button. */
+  isUpdating: boolean
   /** Which of the six readings the row draws. */
   fields: Fields
   /** True while the menu of readings is open under the row. */

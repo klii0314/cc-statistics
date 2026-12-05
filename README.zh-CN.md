@@ -23,11 +23,11 @@ TTFT 1.24s   TPS 52.3 token/s   tokens 1.54M   cache 88.40%   turn $0.0042   ses
 
 ## 菜单
 
-横栏最左侧的 `☰` 打开一个四行的面板。
+横栏最左侧的 `☰` 打开一个面板：显示项、币种与模型、按模型汇总、费率字段。
 
 **显示项** —— 六个开关（`✓ ttft`、`· tps` …）。隐藏的项完全不占位。选择是全局的：任一对话改动后，其他会话在几秒内同步。
 
-**币种与模型** —— `$` 或 `¥` 立即切换 `turn`、`session` 的符号，以及旁边费率字段的单位。选 `¥` 时出现 `fx` 字段（每美元兑人民币，默认 7.2），引擎账本的美元金额和 pricing.json 的美元费率都按它换算；菜单里填的费率本身按所选币种填写，不再换算。后面的名字是最近一次回答的模型，四个费率属于它。`reset rates` 清除所有在横栏里填过的费率，交回 pricing.json 或引擎账本计价。
+**币种与模型** —— `$` 或 `¥` 立即切换 `turn`、`session` 的符号，以及旁边费率字段的单位。选 `¥` 时出现 `fx` 字段（每美元兑人民币，默认 7.2），引擎账本的美元金额和 pricing.json 的费率都按它换算；菜单里填的费率本身按所选币种填写，不再换算。后面的名字是最近一次回答的模型；按 `⟳` 可以在本会话回答过的模型间切换，四个费率跟着当前模型走。`reset rates` 清除所有在横栏里填过的费率，交回 pricing.json 或引擎账本计价。
 
 **费率** —— `input`、`output`、`cacheRead`、`cacheWrite` 四个字段，单位是按所选币种计的百万 token 价格。输入数字后按回车保存。
 
@@ -36,7 +36,9 @@ TTFT 1.24s   TPS 52.3 token/s   tokens 1.54M   cache 88.40%   turn $0.0042   ses
 - 费率绑定到显示的模型。计价时按每条响应的 `usage.model` 匹配：先精确同名，再按 id 里包含的最长 key（如 `claude-sonnet-5-5-20260101` 里的 `sonnet`），最后用兜底行。
 - 费率和显示项一样存在插件的 `$.store` 里，跨会话共享。
 
-**更新** —— 行尾的 `update <版本>` 只在新版本存在时出现，执行 `claude plugin update cc-statistics` 并提示结果，之后按提示 `/reload-plugins`。
+**按模型** —— 每个回答过的模型一行，列出它用掉的 token；用插件自己的费率计价时还列出它分摊的金额，引擎账本模式下只能逐模型看到 token。token 多的排在前面。
+
+**更新** —— 行尾的 `update <版本>` 只在新版本存在时出现，执行 `claude plugin update cc-statistics`，运行期间显示 `updating…`，结束后提示结果；之后按提示 `/reload-plugins`。
 
 ## 安装
 
@@ -83,6 +85,7 @@ claude plugin install cc-statistics@cc-statistics --scope user
 
 ```json
 {
+  "currency": "usd",
   "multiplier": 1,
   "models": {
     "claude-sonnet-4-5": { "input": 1, "output": 5, "cacheRead": 0.1, "cacheWrite": 1.25 }
@@ -91,7 +94,7 @@ claude plugin install cc-statistics@cc-statistics --scope user
 }
 ```
 
-- 数值是百万 token 的**美元**价格；选 `¥` 时按菜单里的 `fx` 汇率换算。`cacheWrite` 不区分 5 分钟和 1 小时。
+- 数值单位由文件的 `currency` 指定（`"usd"` 为默认，也可写 `"cny"`），是百万 token 的价格；横栏按菜单里的 `fx` 汇率换算成当前 `$`/`¥`。`cacheWrite` 不区分 5 分钟和 1 小时。
 - 匹配顺序：精确 id → id 里包含的最长 key → `fallback`；都不中按 0 计，并在日志提示一次。
 - `multiplier` 乘在所有金额上；只写倍率时改为折算引擎账本。
 - 文件在每轮开始时读取，改完下一轮生效。

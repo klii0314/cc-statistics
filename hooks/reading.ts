@@ -7,7 +7,7 @@ import { priceUsage } from './usage'
  * The shape tag the `reading` atom carries. Bump it whenever the `Reading`
  * contract changes, so a reload does not read an older build's value.
  */
-export const READING_SHAPE = 'reading-13'
+export const READING_SHAPE = 'reading-14'
 
 /** A rate row before anything is typed: editing one field starts from this. */
 export const ZERO_RATES: Rates = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
@@ -25,6 +25,7 @@ export const EMPTY: Reading = Object.freeze({
   pricedBy: 'ledger',
   customUsd: 0,
   updateVersion: null,
+  isUpdating: false,
   fields: ALL_FIELDS,
   isMenuOpen: false,
   rates: null,
@@ -72,13 +73,6 @@ export function turnCost(sessionUsd: number | null, turnStartUsd: number | null)
   }
 
   return Math.max(0, sessionUsd - turnStartUsd)
-}
-
-// Who the row's costs are in: the ledger and `pricing.json` are US dollars,
-// which the renderer converts with `fx` under `¥`; the menu's rates are typed
-// in the chosen currency already and are shown as they are.
-export function fxOf(row: Reading): number {
-  return row.currency === 'cny' ? row.exchangeRate : 1
 }
 
 // A row priced from the plugin's own rates: the figures are in the chosen

@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { count, EMPTY, fxOf, money, percent, rate, seconds, turnCost } from '../hooks/reading'
+import { count, money, percent, rate, seconds, turnCost } from '../hooks/reading'
 
 test('costs show four decimals below a tenth and two above', () => {
   expect(money(0, '$')).toBe('$0.00')
@@ -32,9 +32,4 @@ test('a turn costs what the session gained, never less than zero', () => {
   expect(turnCost(0.5, 1)).toBe(0)
   expect(turnCost(null, 0.5)).toBeNull()
   expect(turnCost(0.5, null)).toBeNull()
-})
-
-test('only a yuan row converts with the exchange rate', () => {
-  expect(fxOf({ ...EMPTY, currency: 'cny', exchangeRate: 7.2 })).toBe(7.2)
-  expect(fxOf({ ...EMPTY, currency: 'usd', exchangeRate: 7.2 })).toBe(1)
 })

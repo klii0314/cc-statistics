@@ -110,9 +110,13 @@ claude plugin install cc-statistics@cc-statistics --scope user
 ## 开发
 
 ```bash
-claude plugin validate .
+claude plugin validate --strict .
 ```
 
 ```bash
 claude plugin test .
 ```
+
+## 变更记录
+
+见 [CHANGELOG.md](CHANGELOG.md)。

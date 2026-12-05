@@ -110,9 +110,13 @@ The band is drawn by Claude Code directly above the message box, on the desktop,
 ## Development
 
 ```bash
-claude plugin validate .
+claude plugin validate --strict .
 ```
 
 ```bash
 claude plugin test .
 ```
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).

@@ -1,18 +1,4 @@
-import type { StoredPricing } from '../types'
-
-/**
- * What one model is billed at, in US dollars per million tokens.
- */
-export type Rates = {
-  /** Uncached input tokens. */
-  input: number
-  /** Output tokens, thinking included. */
-  output: number
-  /** Input tokens the prompt cache served. */
-  cacheRead: number
-  /** Input tokens written to the prompt cache (both cache lifetimes). */
-  cacheWrite: number
-}
+import type { Rates, StoredPricing, UsageCounts } from '../types'
 
 /**
  * What `pricing.json` holds: a rate row per model, a fallback row, and a
@@ -28,14 +14,6 @@ export type Pricing = {
   models: Record<string, Rates>
   /** The row a model no key matches is priced at. */
   fallback?: Rates
-}
-
-/** The token counts of a response's usage, as a rate row prices them. */
-export type UsageCounts = {
-  input_tokens: number
-  output_tokens: number
-  cache_read_input_tokens: number
-  cache_creation_input_tokens: number
 }
 
 function isRate(value: unknown): value is number {

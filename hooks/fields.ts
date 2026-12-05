@@ -1,14 +1,14 @@
 import type { Fields } from '../types'
 
 /** Every reading shown: the value a session starts with. */
-export const ALL_FIELDS: Fields = {
+export const ALL_FIELDS: Fields = Object.freeze({
   ttft: true,
   tps: true,
   tokens: true,
   cache: true,
   turn: true,
   session: true,
-}
+})
 
 /** Whether two selections show the same readings. */
 export function sameFields(a: Fields, b: Fields): boolean {

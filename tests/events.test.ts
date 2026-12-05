@@ -2,6 +2,9 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, SessionUsage } from 'claude-code'
 
+import { hashText } from '../hooks/keys'
+import { BAND } from './fixtures'
+
 // The ledger figures the mocks answer with; only `cost` is read by the plugin.
 const USAGE = { startedAt: 0, context: {}, rateLimits: [], cost: { usd: 0 } } as unknown as SessionUsage
 
@@ -11,33 +14,6 @@ const RATES = {
     opus: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
     sonnet: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
   },
-}
-
-const BAND = {
-  plugin: 'cc-statistics',
-  component: 'AbovePrompt',
-  props: {
-    hasSurvey: false,
-    isCollapsed: false,
-    isWorking: false,
-    maxRows: 8,
-    bodyColumns: 100,
-    scroll: { offset: 0, bodyRows: 8 },
-    view: {},
-  },
-} as const
-
-// The module's own key hash, so a test can seed the entry a conversation
-// will read back.
-function hashText(text: string): string {
-  let hash = 2166136261
-
-  for (let i = 0; i < text.length; i += 1) {
-    hash ^= text.charCodeAt(i)
-    hash = Math.imul(hash, 16777619)
-  }
-
-  return (hash >>> 0).toString(16)
 }
 
 function counts(model: string, input: number, output = 0) {

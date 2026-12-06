@@ -49,21 +49,29 @@ export function isNewer(latest: string, current: string): boolean {
   return false
 }
 
+// A path segment of plain characters, and not a relative one: the pair goes
+// into a URL as it is.
+const SEGMENT = /^[A-Za-z0-9_.-]+$/
+
+function isSegment(part: string): boolean {
+  return SEGMENT.test(part) && part !== '.' && part !== '..'
+}
+
+/** An `owner/repo` pair made of two such segments, without a `.git` tail. */
+function repoSlug(value: string): string | null {
+  const parts = value.replace(/\.git$/, '').split('/')
+
+  return parts.length === 2 && parts.every(isSegment) ? parts.join('/') : null
+}
+
 function fromGithubUrl(url: string): string | null {
   const match = url.match(/github\.com[/:]([^/]+)\/([^/?#]+)/i)
 
-  if (match === null) {
+  if (match === null || match[1] === undefined || match[2] === undefined) {
     return null
   }
 
-  const owner = match[1]
-  let repo = match[2] ?? ''
-
-  if (repo.endsWith('.git')) {
-    repo = repo.slice(0, -4)
-  }
-
-  return owner !== undefined && repo !== '' ? `${owner}/${repo}` : null
+  return repoSlug(`${match[1]}/${match[2]}`)
 }
 
 /**
@@ -78,9 +86,7 @@ export function repoOf(source: unknown): string | null {
   const entry = source as { source?: unknown; repo?: unknown; url?: unknown }
 
   if (entry.source === 'github' && typeof entry.repo === 'string') {
-    return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(entry.repo)
-      ? entry.repo.replace(/\.git$/, '')
-      : null
+    return repoSlug(entry.repo)
   }
 
   if (typeof entry.url === 'string') {

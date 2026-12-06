@@ -19,8 +19,20 @@ test('a marketplace source names its GitHub repository', () => {
   expect(repoOf({ source: 'github', repo: 'klii0314/cc-statistics' })).toBe('klii0314/cc-statistics')
   expect(repoOf({ source: 'git', url: 'https://github.com/klii0314/cc-statistics.git' }))
     .toBe('klii0314/cc-statistics')
+  expect(repoOf({ source: 'git', url: 'git@github.com:klii0314/cc-statistics.git' }))
+    .toBe('klii0314/cc-statistics')
   expect(repoOf({ source: 'directory', path: 'C:/somewhere' })).toBeNull()
   expect(repoOf(null)).toBeNull()
+})
+
+test('a repository name that is not two plain segments names nothing', () => {
+  // Whatever a marketplace file holds goes into a URL as it is, so the
+  // segments are checked the same way whichever field they came from.
+  expect(repoOf({ source: 'github', repo: 'owner/..' })).toBeNull()
+  expect(repoOf({ source: 'github', repo: 'owner/repo/extra' })).toBeNull()
+  expect(repoOf({ source: 'github', repo: 'owner/re po' })).toBeNull()
+  expect(repoOf({ source: 'git', url: 'https://github.com/owner/../evil' })).toBeNull()
+  expect(repoOf({ source: 'git', url: 'https://github.com/owner/repo?x=1' })).toBe('owner/repo')
 })
 
 test('the manifest URL points at the repository tip', () => {

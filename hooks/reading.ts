@@ -1,5 +1,5 @@
 import type { Pricing } from './pricing'
-import type { Reading, Rates } from '../types'
+import type { Reading } from '../types'
 import { ALL_FIELDS } from './fields'
 import { priceUsage } from './usage'
 
@@ -7,23 +7,19 @@ import { priceUsage } from './usage'
  * The shape tag the `reading` atom carries. Bump it whenever the `Reading`
  * contract changes, so a reload does not read an older build's value.
  */
-export const READING_SHAPE = 'reading-14'
-
-/** A rate row before anything is typed: editing one field starts from this. */
-export const ZERO_RATES: Rates = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+export const READING_SHAPE = 'reading-15'
 
 // Frozen: every update replaces the pieces it changes, so a shared nested
 // object would only ever be a mistake waiting to happen.
 export const EMPTY: Reading = Object.freeze({
   ttftMs: null,
   tps: null,
-  sessionUsd: null,
-  turnUsd: null,
+  sessionCost: null,
+  turnCost: null,
   isStreaming: false,
   usage: Object.freeze({}),
   turnUsage: Object.freeze({}),
   pricedBy: 'ledger',
-  customUsd: 0,
   updateVersion: null,
   isUpdating: false,
   fields: ALL_FIELDS,
@@ -67,7 +63,16 @@ export function percent(part: number, whole: number): string {
   return whole > 0 ? `${((part / whole) * 100).toFixed(2)}%` : '—'
 }
 
-export function turnCost(sessionUsd: number | null, turnStartUsd: number | null): number | null {
+/**
+ * A rate as a field shows it: six significant digits, so a rate converted
+ * into the chosen currency reads as 21.6 rather than 21.599999999999998.
+ */
+export function formatRate(value: number): string {
+  return String(Number(value.toPrecision(6)))
+}
+
+/** What a turn cost on the ledger: what the session gained, never less than zero. */
+export function turnDelta(sessionUsd: number | null, turnStartUsd: number | null): number | null {
   if (sessionUsd === null || turnStartUsd === null) {
     return null
   }
@@ -78,13 +83,12 @@ export function turnCost(sessionUsd: number | null, turnStartUsd: number | null)
 // A row priced from the plugin's own rates: the figures are in the chosen
 // currency, each model's tokens at its own row's rates.
 export function priceWith(row: Reading, pricing: Pricing): Reading {
-  const sessionUsd = priceUsage(row.usage, pricing)
+  const sessionCost = priceUsage(row.usage, pricing)
 
   return {
     ...row,
     pricedBy: 'custom' as const,
-    customUsd: sessionUsd,
-    sessionUsd,
-    turnUsd: priceUsage(row.turnUsage, pricing),
+    sessionCost,
+    turnCost: priceUsage(row.turnUsage, pricing),
   }
 }

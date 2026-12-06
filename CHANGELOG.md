@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.12.0 — 2026-12-06
+
+- A chat that has not answered yet no longer adopts the counts of an older
+  chat with the same directory and first message; it takes its own slot.
+- `/clear` no longer stamps an entry for a chat that never answered, and a
+  write or a restore already on its way when `/clear` lands can no longer
+  bring the ended chat's counts back.
+- Rates typed in the menu remember the unit they were typed in and convert
+  with the `$`/`¥` switch and the `fx` rate; only the field typed is saved, so
+  the other three keep following `pricing.json`.
+- A half-typed rate belongs to the model it was typed for: a response on
+  another model shows that model's rate instead, and Enter saves what the
+  field shows.
+- A load that never saw `session.start` reads the stored counts back instead
+  of overwriting them.
+- A response whose model id cannot be a table's key is left out of the counts
+  and logged once.
+- The wide row counts the update button's width, a band with no width to go by
+  draws two lines, the first reading that shows starts its line flush, and the
+  model name in the menu gives way on a narrow band.
+- `session.start` reads what it needs at once; the shared settings live in one
+  store record, so a session follows the others with a single read every few
+  seconds; pruning runs once a day per session.
+- The update button runs `claude plugin update <name>@<marketplace>`, and a
+  marketplace's repository name is checked before it goes into a URL.
+- Internals: the hook is split into `persistence` (the store) and `view` (the
+  band); `customUsd` is gone; the two costs are named `sessionCost` and
+  `turnCost`, since they are not always dollars; handlers no longer leave
+  unhandled rejections behind.
+
 ## 0.11.0 — 2026-12-05
 
 - Cycle the model whose rates the menu edits through every model the session

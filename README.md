@@ -27,18 +27,20 @@ The `☰` button on the left opens a panel with the readings, the currency and m
 
 **Readings** — six switches (`✓ ttft`, `· tps`, …). A hidden reading draws nothing at all. The choice is global: every session reads it back within a few seconds of a change.
 
-**Currency and model** — `$` or `¥` sets the symbol on `turn` and `session` immediately, and the unit of the rate fields beside it. With `¥`, an `fx` field (yuan per US dollar, default 7.2) converts the engine's ledger figures and `pricing.json`'s rates; rates typed in the menu are already in the chosen currency and pass through. The name after them is the model that last answered; press `⟳` to cycle through every model this session has answered over, and the rate fields follow that model. `reset rates` drops every rate typed in the band, so `pricing.json` or the engine's ledger prices again.
+**Currency and model** — `$` or `¥` sets the symbol on `turn` and `session` immediately, and the unit of the rate fields beside it. With `¥`, an `fx` field (yuan per US dollar, default 7.2) converts the engine's ledger figures, `pricing.json`'s rates and the menu's own rates: a rate typed under `$` is remembered as dollars and shown in yuan, and the other way round, so the number you typed keeps its meaning when you switch. The name after them is the model that last answered; press `⟳` to cycle through every model this session has answered over, and the rate fields follow that model. `reset rates` drops every rate typed in the band, so `pricing.json` or the engine's ledger prices again.
 
 **Rates** — four fields (`input`, `output`, `cacheRead`, `cacheWrite`), in the chosen currency per million tokens. Type a value and press Enter to save it.
 
 - The fields show the rate in force, and keep a half-typed value through the redraws a streaming turn brings.
+- Only the field you typed is saved. The other three keep following `pricing.json` — its row for that model, another row the model's id contains, or its fallback — so editing one never freezes or zeroes the rest.
+- A half-typed value belongs to the model it was typed for. If a response on another model arrives before you press Enter, the field shows that model's rate, and Enter saves what the field shows.
 - Saving reprices `turn` and `session` at once from the tokens already counted: each model's tokens at that model's own rates, cache writes at `cacheWrite`.
 - A rate is bound to the model shown. Pricing matches each response's `usage.model`: the exact id first, then the longest key the id contains (`sonnet` in `claude-sonnet-5-5-20260101`), then the fallback row.
 - Rates, like the switches, live in the plugin's `$.store` and are shared across sessions.
 
 **By model** — one line per model that answered, with the tokens it moved and, when the plugin's own rates price the responses, its share of the cost; under the engine's ledger only the tokens are known per model. The busiest model comes first.
 
-**Update** — at the row's right end, `update <version>` appears only when a newer version is installed or published. It runs `claude plugin update cc-statistics`, reads `updating…` while it works, and says how it went; press `/reload-plugins` afterwards.
+**Update** — at the row's right end, `update <version>` appears only when a newer version is installed or published. It runs `claude plugin update <name>@<marketplace>` for the copy the check found, reads `updating…` while it works, and says how it went; press `/reload-plugins` afterwards.
 
 ## Install
 
@@ -102,7 +104,11 @@ The `update` button decides in two ways: a folder install compares the folder's 
 
 ## Persistence and scope
 
-`tokens`, `cache` and the custom cost are the plugin's own counts: they begin when the plugin first sees a response, so earlier turns are not backfilled (cost is unaffected — that is the engine's ledger). They are mirrored into `$.store` under the conversation's working directory and first user message, so a restart, a resume or a worker respawn reads them back; a new conversation starts at zero, and `/clear` deletes the saved entry. Each entry is stamped with a digest of its conversation — the opener's text itself is not kept — so two chats with the same directory and opener keep separate entries instead of sharing counts, and `/clear` removes only its own. The model shown in the menu is saved with them. Entries from older builds are stamped on first sight, and an entry untouched for 30 days is pruned at the next session start.
+`tokens`, `cache` and the custom cost are the plugin's own counts: they begin when the plugin first sees a response, so earlier turns are not backfilled (cost is unaffected — that is the engine's ledger). They are mirrored into `$.store` under the conversation's working directory and first user message, so a restart, a resume or a worker respawn reads them back; a new conversation starts at zero, and `/clear` deletes the saved entry. The model shown in the menu is saved with them.
+
+A conversation is recognised by its directory and opener only once it has answered: a restart, a resume and a respawn copy the transcript, so an answer in it means the conversation is already under way. A chat that holds nothing but its opener has just begun and takes an empty slot, so a new chat whose first message happens to be the same as an older one's never inherits that chat's counts. Each entry is stamped with a digest of its opener — the text itself is not kept, though a short opener can still be guessed back from a short hash — so two conversations whose directory and opener hash alike keep separate entries, and `/clear` removes only its own. Entries from older builds are stamped on first sight, and an entry untouched for 30 days is pruned at the next session start (at most once a day per session).
+
+The bookkeeping belongs to the conversation the process is running: the plugin assumes one conversation at a time per process.
 
 `session` cost comes from the engine and resets with the session.
 
@@ -115,6 +121,8 @@ The band is drawn by Claude Code directly above the message box, on the desktop,
 ```bash
 claude plugin validate --strict .
 ```
+
+`--strict` fails on the type errors the validator finds in the hook and its tests, so this is the type check too.
 
 ```bash
 claude plugin test .

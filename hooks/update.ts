@@ -132,6 +132,10 @@ async function newerVersion($: EngineInterface): Promise<string | null> {
       return null
     }
 
+    // The id names the marketplace too, so the button's own `plugin update`
+    // cannot land on another marketplace's copy of the same name.
+    updateTarget = row.id
+
     if (onDisk !== null) {
       // An older folder is a downgrade, not an update waiting to be taken.
       return isNewer(onDisk, installed) ? onDisk : null
@@ -141,6 +145,15 @@ async function newerVersion($: EngineInterface): Promise<string | null> {
   }
 
   return null
+}
+
+// The `name@marketplace` id the last check found this plugin under, for the
+// button's own update command.
+let updateTarget: string | null = null
+
+/** The id `claude plugin update` should be given, or null before a check has found one. */
+export function updateTargetId(): string | null {
+  return updateTarget
 }
 
 // After an update, the next ask should not wait out the throttle.

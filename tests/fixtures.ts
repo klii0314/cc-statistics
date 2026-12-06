@@ -12,3 +12,14 @@ export const BAND = {
     view: {},
   },
 } as const
+
+// The sandbox the tests run in has the timer; its types do not.
+declare function setTimeout(handler: () => void, timeout: number): unknown
+
+/**
+ * A turn of the event loop: the engine runs a timer's callback outside the
+ * microtasks that settling a held clock flushes.
+ */
+export const macrotask = (): Promise<void> => new Promise(resolve => {
+  setTimeout(resolve, 1)
+})

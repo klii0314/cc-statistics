@@ -15,9 +15,9 @@ export type Reading = {
    * it with the exchange rate under `¥`); the plugin's own rates are already
    * in the chosen currency.
    */
-  sessionUsd: number | null
-  /** What the latest turn has cost so far, in the same unit as `sessionUsd`. */
-  turnUsd: number | null
+  sessionCost: number | null
+  /** What the latest turn has cost so far, in the same unit as `sessionCost`. */
+  turnCost: number | null
   /** True while a model response of the turn is streaming. */
   isStreaming: boolean
   /** Tokens this session has moved, a row per model id, as the API reported them. */
@@ -28,14 +28,9 @@ export type Reading = {
    * Where the two costs came from: `ledger` is the engine's `/cost` (with any
    * multiplier `pricing.json` names), always US dollars; `custom` is priced
    * from rate rows — the file's (converted into the chosen currency) and the
-   * menu's (typed in it).
+   * menu's (converted from the unit they were typed in).
    */
   pricedBy: 'ledger' | 'custom'
-  /**
-   * What the plugin's own rates have priced this session, in the chosen
-   * currency (`custom` only; 0 when the ledger prices the row).
-   */
-  customUsd: number
   /**
    * The newer version the band offers, when one is installed but not taken;
    * null when the installed copy is the one on disk.
@@ -61,8 +56,8 @@ export type Reading = {
   currency: 'usd' | 'cny'
   /**
    * Yuan per US dollar: the ledger's dollar figures are multiplied by it when
-   * `¥` is chosen and no own rates price them. Unused for custom rates, which
-   * are already typed in the chosen currency.
+   * `¥` is chosen and no own rates price them, and the file's and the menu's
+   * rows are converted with it when they are in the other unit.
    */
   exchangeRate: number
   /**
@@ -71,6 +66,12 @@ export type Reading = {
    * exchange-rate field's draft.
    */
   drafts: {
+    /**
+     * The model the four rate drafts were typed for. They are drawn only while
+     * it is still the model shown, so a response on another model cannot turn
+     * a half-typed rate into that model's rate.
+     */
+    model?: string | null
     input?: string
     output?: string
     cacheRead?: string
@@ -87,10 +88,19 @@ export type Rates = {
   cacheWrite: number
 }
 
-/** The rates the menu saved: a row per model, and one for any other model. */
+/**
+ * What the menu saved: the fields typed for a model, and for any model no row
+ * names. A field that was never typed is absent and keeps following
+ * `pricing.json`.
+ */
 export type StoredPricing = {
-  models?: Record<string, Rates>
-  fallback?: Rates
+  models?: Record<string, Partial<Rates>>
+  fallback?: Partial<Rates>
+  /**
+   * The unit the rows were typed in. Absent means the unit that was chosen
+   * when they were typed, which is how they were read before this was kept.
+   */
+  currency?: 'usd' | 'cny'
 }
 
 /** Which readings the row shows; the menu on the left toggles them. */

@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { count, money, percent, rate, seconds, turnCost } from '../hooks/reading'
+import { count, formatRate, money, percent, rate, seconds, turnDelta } from '../hooks/reading'
 
 test('costs show four decimals below a tenth and two above', () => {
   expect(money(0, '$')).toBe('$0.00')
@@ -28,8 +28,15 @@ test('TTFT and speed format by their own scales', () => {
 })
 
 test('a turn costs what the session gained, never less than zero', () => {
-  expect(turnCost(1, 0.5)).toBe(0.5)
-  expect(turnCost(0.5, 1)).toBe(0)
-  expect(turnCost(null, 0.5)).toBeNull()
-  expect(turnCost(0.5, null)).toBeNull()
+  expect(turnDelta(1, 0.5)).toBe(0.5)
+  expect(turnDelta(0.5, 1)).toBe(0)
+  expect(turnDelta(null, 0.5)).toBeNull()
+  expect(turnDelta(0.5, null)).toBeNull()
+})
+
+test('a rate field shows a converted rate without its float tail', () => {
+  expect(formatRate(3 * 7.2)).toBe('21.6')
+  expect(formatRate(21.6 / 7.2)).toBe('3')
+  expect(formatRate(0.3)).toBe('0.3')
+  expect(formatRate(1.25)).toBe('1.25')
 })

@@ -52,8 +52,16 @@ export function readTable(raw: unknown): UsageTable | null {
   return table
 }
 
-/** One response's counts, added to its own model's row. */
+/**
+ * One response's counts, added to its own model's row. A model id that cannot
+ * be a row's key (`__proto__`) is left out: reading it would take the table's
+ * prototype for the row and turn every count into NaN.
+ */
 export function addUsage(table: UsageTable, usage: UsageCounts & { model: string }): UsageTable {
+  if (!isModelKey(usage.model)) {
+    return table
+  }
+
   const prev = table[usage.model] ?? NO_COUNTS
 
   return {

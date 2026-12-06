@@ -2,36 +2,47 @@ import type { EngineInterface } from 'claude-code'
 
 import type { Fields, Rates, StoredPricing } from '../types'
 import { readFields } from './fields'
-import { isModelKey, readRates } from './pricing'
+import { isModelKey, readRateFields, readRates } from './pricing'
 
-// The selection sleeps in `$.store`, so a toggle in one session reaches the
-// others within a few seconds.
-const FIELDS_KEY = 'fields'
-export const FIELD_SYNC_MS = 3000
+// Every setting the sessions share lives in one record, so a session reads the
+// store once to follow what another session changed. An install from before
+// this was merged still has four keys; they are folded into the record the
+// first time they are read.
+const SETTINGS_KEY = 'settings'
+const SETTINGS_VERSION = 1
+const LEGACY_KEYS = ['fields', 'rates', 'currency', 'exchangeRate'] as const
 
-export async function savedFields($: EngineInterface): Promise<Fields | null> {
-  try {
-    return readFields(await $.store.get(FIELDS_KEY))
-  } catch {
-    return null
-  }
+/** How often a session reads the shared settings back. */
+export const SETTINGS_SYNC_MS = 3000
+
+/** What the sessions share; anything unset means "nobody chose it". */
+export type Settings = {
+  fields: Fields | null
+  rates: StoredPricing | null
+  currency: 'usd' | 'cny' | null
+  exchangeRate: number | null
 }
 
-export async function saveFields($: EngineInterface, fields: Fields): Promise<void> {
-  try {
-    await $.store.set(FIELDS_KEY, fields)
-  } catch {
-    // A refused write leaves the other sessions as they were.
-  }
+const NONE: Settings = Object.freeze({
+  fields: null,
+  rates: null,
+  currency: null,
+  exchangeRate: null,
+})
+
+function isCurrency(raw: unknown): raw is 'usd' | 'cny' {
+  return raw === 'usd' || raw === 'cny'
 }
 
-// The four prices live in `$.store` too, so every session prices the same and
-// a value survives a restart. They are laid over the file's rows.
-const RATES_KEY = 'rates'
+function isExchangeRate(raw: unknown): raw is number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0
+}
 
-// What the menu saves: a row per model, plus one for any model it does not
-// name. An earlier version stored a single flat row, which reads as the
-// fallback.
+/**
+ * What the menu saves: the fields typed for a model, plus those typed for any
+ * model no row names. An earlier version stored a single flat row, which
+ * reads as the fallback.
+ */
 export function readStoredPricing(raw: unknown): StoredPricing | null {
   const flat = readRates(raw)
 
@@ -43,18 +54,18 @@ export function readStoredPricing(raw: unknown): StoredPricing | null {
     return null
   }
 
-  const record = raw as { models?: unknown; fallback?: unknown }
+  const record = raw as { models?: unknown; fallback?: unknown; currency?: unknown }
   const stored: StoredPricing = {}
   const models = record.models
 
   if (models !== null && typeof models === 'object' && !Array.isArray(models)) {
-    const rows: Record<string, Rates> = {}
+    const rows: Record<string, Partial<Rates>> = {}
 
     for (const [model, row] of Object.entries(models)) {
-      const rates = readRates(row)
+      const fields = readRateFields(row)
 
-      if (rates !== null && isModelKey(model)) {
-        rows[model] = rates
+      if (fields !== null && isModelKey(model)) {
+        rows[model] = fields
       }
     }
 
@@ -63,40 +74,20 @@ export function readStoredPricing(raw: unknown): StoredPricing | null {
     }
   }
 
-  const fallback = readRates(record.fallback)
+  const fallback = readRateFields(record.fallback)
 
   if (fallback !== null) {
     stored.fallback = fallback
   }
 
+  if (isCurrency(record.currency)) {
+    stored.currency = record.currency
+  }
+
   return stored.models === undefined && stored.fallback === undefined ? null : stored
 }
 
-export async function savedRates($: EngineInterface): Promise<StoredPricing | null> {
-  try {
-    return readStoredPricing(await $.store.get(RATES_KEY))
-  } catch {
-    return null
-  }
-}
-
-export async function saveRates($: EngineInterface, rates: StoredPricing): Promise<void> {
-  try {
-    await $.store.set(RATES_KEY, rates)
-  } catch {
-    // A refused write costs the next session the value, never this row.
-  }
-}
-
-export async function clearRates($: EngineInterface): Promise<void> {
-  try {
-    await $.store.delete(RATES_KEY)
-  } catch {
-    // A store that refuses still leaves this session's row reverted.
-  }
-}
-
-function sameRateRow(a: Rates | undefined, b: Rates | undefined): boolean {
+function sameRateFields(a: Partial<Rates> | undefined, b: Partial<Rates> | undefined): boolean {
   if (a === undefined || b === undefined) {
     return a === b
   }
@@ -112,7 +103,7 @@ export function sameRates(a: StoredPricing | null, b: StoredPricing | null): boo
     return a === b
   }
 
-  if (!sameRateRow(a.fallback, b.fallback)) {
+  if (a.currency !== b.currency || !sameRateFields(a.fallback, b.fallback)) {
     return false
   }
 
@@ -121,7 +112,7 @@ export function sameRates(a: StoredPricing | null, b: StoredPricing | null): boo
   const names = new Set([...Object.keys(left), ...Object.keys(right)])
 
   for (const name of names) {
-    if (!sameRateRow(left[name], right[name])) {
+    if (!sameRateFields(left[name], right[name])) {
       return false
     }
   }
@@ -129,44 +120,125 @@ export function sameRates(a: StoredPricing | null, b: StoredPricing | null): boo
   return true
 }
 
-// The unit the costs are shown in.
-const CURRENCY_KEY = 'currency'
-
-export async function savedCurrency($: EngineInterface): Promise<'usd' | 'cny' | null> {
-  try {
-    const raw = await $.store.get(CURRENCY_KEY)
-
-    return raw === 'usd' || raw === 'cny' ? raw : null
-  } catch {
-    return null
+function readRecord(raw: Record<string, unknown>): Settings {
+  return {
+    fields: readFields(raw.fields),
+    rates: readStoredPricing(raw.rates),
+    currency: isCurrency(raw.currency) ? raw.currency : null,
+    exchangeRate: isExchangeRate(raw.exchangeRate) ? raw.exchangeRate : null,
   }
 }
 
-export async function saveCurrency($: EngineInterface, currency: 'usd' | 'cny'): Promise<void> {
+type Loaded = { settings: Settings; legacy: boolean }
+
+async function readSettings($: EngineInterface): Promise<Loaded> {
   try {
-    await $.store.set(CURRENCY_KEY, currency)
+    const raw = await $.store.get(SETTINGS_KEY)
+
+    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+      return { settings: readRecord(raw as Record<string, unknown>), legacy: false }
+    }
+
+    const [fields, rates, currency, exchangeRate] = await Promise.all(
+      LEGACY_KEYS.map(key => $.store.get(key)),
+    )
+
+    return {
+      settings: {
+        fields: readFields(fields),
+        rates: readStoredPricing(rates),
+        currency: isCurrency(currency) ? currency : null,
+        exchangeRate: isExchangeRate(exchangeRate) ? exchangeRate : null,
+      },
+      legacy: true,
+    }
   } catch {
-    // A refused write leaves the other sessions as they were.
+    return { settings: NONE, legacy: false }
   }
 }
 
-// The yuan-per-dollar the ledger's figures are shown at.
-const FX_KEY = 'exchangeRate'
-
-export async function savedExchangeRate($: EngineInterface): Promise<number | null> {
-  try {
-    const raw = await $.store.get(FX_KEY)
-
-    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : null
-  } catch {
-    return null
-  }
+function hasAny(settings: Settings): boolean {
+  return settings.fields !== null
+    || settings.rates !== null
+    || settings.currency !== null
+    || settings.exchangeRate !== null
 }
 
-export async function saveExchangeRate($: EngineInterface, rate: number): Promise<void> {
-  try {
-    await $.store.set(FX_KEY, rate)
-  } catch {
-    // A refused write leaves the other sessions as they were.
+// The four keys an older build wrote are gone once the record holds them, so a
+// rate cleared from the record cannot come back from them.
+let legacyDropped = false
+
+async function dropLegacy($: EngineInterface): Promise<void> {
+  if (legacyDropped) {
+    return
   }
+
+  legacyDropped = true
+  await Promise.all(LEGACY_KEYS.map(key => $.store.delete(key).catch(() => undefined)))
+}
+
+// Writes queue behind one another: each reads the record when its turn comes,
+// so a change to one setting never lands on top of a stale copy of another.
+let writeQueue: Promise<void> = Promise.resolve()
+
+/**
+ * Changes the shared settings and returns once the store has answered. A
+ * refused write leaves the other sessions as they were.
+ */
+function updateSettings(
+  $: EngineInterface,
+  change: (current: Settings) => Settings,
+): Promise<void> {
+  const next = writeQueue.then(async () => {
+    try {
+      const { settings } = await readSettings($)
+
+      await $.store.set(SETTINGS_KEY, { version: SETTINGS_VERSION, ...change(settings) })
+      await dropLegacy($)
+    } catch {
+      // A refused write leaves the other sessions as they were.
+    }
+  })
+
+  writeQueue = next
+
+  return next
+}
+
+/**
+ * What the sessions share right now. The first read of an older install folds
+ * its four keys into the one record, so every later read is a single get.
+ */
+export async function loadSettings($: EngineInterface): Promise<Settings> {
+  const { settings, legacy } = await readSettings($)
+
+  if (legacy && hasAny(settings)) {
+    void updateSettings($, () => settings)
+  }
+
+  return settings
+}
+
+export function saveFields($: EngineInterface, fields: Fields): Promise<void> {
+  return updateSettings($, current => ({ ...current, fields }))
+}
+
+export async function savedRates($: EngineInterface): Promise<StoredPricing | null> {
+  return (await loadSettings($)).rates
+}
+
+export function saveRates($: EngineInterface, rates: StoredPricing): Promise<void> {
+  return updateSettings($, current => ({ ...current, rates }))
+}
+
+export function clearRates($: EngineInterface): Promise<void> {
+  return updateSettings($, current => ({ ...current, rates: null }))
+}
+
+export function saveCurrency($: EngineInterface, currency: 'usd' | 'cny'): Promise<void> {
+  return updateSettings($, current => ({ ...current, currency }))
+}
+
+export function saveExchangeRate($: EngineInterface, exchangeRate: number): Promise<void> {
+  return updateSettings($, current => ({ ...current, exchangeRate }))
 }

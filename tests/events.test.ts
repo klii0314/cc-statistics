@@ -2,8 +2,8 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, SessionUsage } from 'claude-code'
 
-import { hashText } from '../hooks/keys'
-import { BAND } from './fixtures'
+import { hashText, ownerDigest } from '../hooks/keys'
+import { BAND, macrotask } from './fixtures'
 
 // The ledger figures the mocks answer with; only `cost` is read by the plugin.
 const USAGE = { startedAt: 0, context: {}, rateLimits: [], cost: { usd: 0 } } as unknown as SessionUsage
@@ -14,6 +14,13 @@ const RATES = {
     opus: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
     sonnet: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
   },
+}
+
+const MILLION = {
+  input_tokens: 1_000_000,
+  output_tokens: 0,
+  cache_read_input_tokens: 0,
+  cache_creation_input_tokens: 0,
 }
 
 function counts(model: string, input: number, output = 0) {
@@ -48,7 +55,14 @@ function memoryStore(on: On, entries: Record<string, unknown> = {}) {
   })
   on('store.keys', () => ({ value: [...map.keys()] }))
 
-  return { sets, deletes, get: (key: string) => map.get(key) }
+  return {
+    sets,
+    deletes,
+    get: (key: string) => map.get(key),
+    put: (key: string, value: unknown) => {
+      map.set(key, value)
+    },
+  }
 }
 
 type WorldOptions = {
@@ -64,21 +78,40 @@ type WorldOptions = {
 }
 
 // The world beneath the plugin: a held clock, an in-memory store holding the
-// shared rates, a one-message conversation, and a step that answers a million
-// input tokens on whichever model the request names.
+// shared rates, a conversation whose transcript grows as it answers, and a
+// step that answers a million input tokens on whichever model the request
+// names.
 function world(on: On, options: WorldOptions = {}) {
   const clock = mock.clock(on)
   const log = memoryStore(on, { rates: RATES, ...options.entries })
+  const toasts: unknown[] = []
 
   let opener = options.opener ?? 'hello'
+  let answered = false
   const output = options.outputTokens ?? 0
 
   on('session.cwd', () => ({ value: '/proj' }))
-  on('session.messages', () => ({ value: [{ role: 'user', text: opener, toolUses: [] }] }))
+  on('session.messages', () => ({
+    value: answered
+      ? [{ role: 'user', text: opener, toolUses: [] }, { role: 'assistant', text: 'ok', toolUses: [] }]
+      : [{ role: 'user', text: opener, toolUses: [] }],
+  }))
   on('session.usage', () => ({ value: { ...USAGE, cost: { usd: options.usd ?? 0 } } }))
   on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('ui.toast', (_$, e) => {
+    toasts.push(e)
+
+    return { value: undefined }
+  })
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('session.end', (_$, e) => {
+    // A /clear leaves an empty transcript behind; a resume keeps the copy.
+    if (e.reason === 'clear') {
+      answered = false
+    }
+
+    return { sessionId: e.sessionId }
+  })
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
   on('turn.step', async function* (_$, e) {
     if (options.failStream === true) {
@@ -94,11 +127,24 @@ function world(on: On, options: WorldOptions = {}) {
 
     yield { kind: 'text', index: 0, text: 'ok' }
     yield { kind: 'stop', stopReason: 'end_turn', usage: counts(e.model, 1_000_000, output) }
+    answered = true
 
     return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: null }
   })
 
-  return { clock, log, setOpener: (text: string) => { opener = text } }
+  return {
+    clock,
+    log,
+    toasts,
+    setOpener: (text: string) => {
+      opener = text
+    },
+    // The conversation comes back with its transcript, as a restart's or a
+    // resume's does: it has already answered.
+    restart: () => {
+      answered = true
+    },
+  }
 }
 
 // What the band draws after the events ran: the row reads the live atom.
@@ -109,6 +155,15 @@ async function shown($: Engine, text: RegExp): Promise<string | undefined> {
   await ui.unmount()
 
   return found?.text
+}
+
+// The band with its menu open, for the tests that press and type in it.
+async function openMenu($: Engine) {
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  await ui.press({ key: 'more' })
+
+  return ui
 }
 
 async function start($: Engine): Promise<void> {
@@ -124,6 +179,42 @@ async function step($: Engine, turnId: string, index: number, model: string): Pr
     void chunk
   }
 }
+
+// What the shared settings hold now, as the store has them.
+function settingsOf(log: { get: (key: string) => unknown }) {
+  return (log.get('settings') ?? {}) as {
+    fields?: Record<string, boolean> | null
+    rates?: { currency?: string; models?: Record<string, Record<string, number>> } | null
+    currency?: string | null
+    exchangeRate?: number | null
+  }
+}
+
+test('the four keys an older build wrote become one record', async ($, on) => {
+  const fields = { ttft: false, tps: true, tokens: true, cache: true, turn: true, session: true }
+  const { clock, log } = world(on, {
+    entries: { fields, rates: RATES, currency: 'cny', exchangeRate: 8 },
+  })
+
+  await clear($)
+  await start($)
+  await clock.settle()
+
+  // The first read folds them into one record and drops the old keys, so
+  // every later read is a single get. The rates are stamped with the unit
+  // they are read in now.
+  expect(log.get('settings')).toEqual({
+    version: 1,
+    fields,
+    rates: { ...RATES, currency: 'cny' },
+    currency: 'cny',
+    exchangeRate: 8,
+  })
+  expect(log.get('fields')).toBeUndefined()
+  expect(log.get('rates')).toBeUndefined()
+  expect(log.get('currency')).toBeUndefined()
+  expect(log.get('exchangeRate')).toBeUndefined()
+})
 
 test('a model switch prices each model at its own rates', async ($, on) => {
   const { clock } = world(on)
@@ -170,23 +261,57 @@ test('/clear deletes the entry and the next chat writes its own', async ($, on) 
   expect(newKey).not.toBe(oldKey)
 })
 
+test('a /clear before the first answer claims no slot', async ($, on) => {
+  const { log } = world(on)
+
+  // The chat holds only its opener and has nothing stored: /clear has nothing
+  // to delete, and must not stamp an entry for a chat that never answered.
+  await clear($)
+
+  expect(log.sets.filter(key => key.startsWith('reading:'))).toEqual([])
+  expect(log.deletes.filter(key => key.startsWith('reading:'))).toEqual([])
+})
+
+test('a new chat with the same opener starts at zero beside the old one', async ($, on) => {
+  const base = `reading:${hashText('/proj\nhello')}`
+  const older = {
+    usage: { 'claude-sonnet-5-5': { ...MILLION, input_tokens: 50_000_000 } },
+    model: 'claude-sonnet-5-5',
+    savedAt: 0,
+    cwd: '/proj',
+    opener: ownerDigest('hello'),
+  }
+  const { clock, log } = world(on, { entries: { [base]: older } })
+
+  await clear($)
+  await start($)
+
+  // The chat holds only its opener: whatever an earlier chat with the same
+  // first message left under this hash is none of its business.
+  expect(await shown($, /^—$/)).toBe('—')
+
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  // Its own million, not the older chat's fifty.
+  expect(await shown($, /1\.00M/)).toBe('1.00M')
+  expect(await shown($, /\$3\.00/)).toBe('$3.00')
+  expect(log.sets).toContain(`${base}:2`)
+  expect(log.get(base)).toMatchObject({ usage: older.usage })
+})
+
 test('a restored total is added once and priced at its own model\'s rates', async ($, on) => {
   const key = `reading:${hashText('/proj\nhello')}`
-  const saved = {
-    'claude-sonnet-5-5': {
-      input_tokens: 1_000_000,
-      output_tokens: 0,
-      cache_read_input_tokens: 0,
-      cache_creation_input_tokens: 0,
-    },
-  }
-  const { clock, setOpener } = world(on, {
+  const { clock, setOpener, restart } = world(on, {
     opener: 'sentinel',
-    entries: { [key]: { usage: saved, customUsd: 3, model: 'claude-sonnet-5-5', savedAt: 0 } },
+    entries: { [key]: { usage: { 'claude-sonnet-5-5': MILLION }, model: 'claude-sonnet-5-5', savedAt: 0 } },
   })
 
-  // The clear resets under the sentinel opener, leaving the seeded entry.
+  // The clear resets under the sentinel opener, leaving the seeded entry; the
+  // conversation this test is about then comes back with its transcript.
   await clear($)
+  restart()
   setOpener('hello')
   await start($)
 
@@ -219,8 +344,8 @@ test('a resume keeps the entry and the cleared row reads it back', async ($, on)
   expect(log.deletes.length).toBe(deletesBefore)
   expect(await shown($, /^—$/)).toBe('—')
 
-  // The session taking over names the same conversation: its first turn
-  // reads the stored counts back.
+  // The session taking over names the same conversation, its transcript still
+  // holding the answer: its first turn reads the stored counts back.
   await $.turn.start({ text: 'go', turnId: 't2' })
   await clock.settle()
 
@@ -230,15 +355,7 @@ test('a resume keeps the entry and the cleared row reads it back', async ($, on)
 test('a same-hash entry owned by another conversation keeps its own slot', async ($, on) => {
   const base = `reading:${hashText('/proj\nhello')}`
   const foreign = {
-    usage: {
-      'claude-sonnet-5-5': {
-        input_tokens: 1_000_000,
-        output_tokens: 0,
-        cache_read_input_tokens: 0,
-        cache_creation_input_tokens: 0,
-      },
-    },
-    customUsd: 3,
+    usage: { 'claude-sonnet-5-5': MILLION },
     model: 'claude-sonnet-5-5',
     savedAt: 0,
     // The entry under this conversation's hash names a different opener: a
@@ -264,7 +381,6 @@ test('a same-hash entry owned by another conversation keeps its own slot', async
   // digest and stamp it, never its counts.
   expect(log.get(base)).toMatchObject({
     usage: foreign.usage,
-    customUsd: foreign.customUsd,
     model: foreign.model,
   })
 
@@ -276,22 +392,15 @@ test('a same-hash entry owned by another conversation keeps its own slot', async
 
 test('an entry stamped with its conversation reads back with its counts intact', async ($, on) => {
   const key = `reading:${hashText('/proj\nhello')}`
-  const saved = {
-    'claude-sonnet-5-5': {
-      input_tokens: 1_000_000,
-      output_tokens: 0,
-      cache_read_input_tokens: 0,
-      cache_creation_input_tokens: 0,
-    },
-  }
-  const { clock, log, setOpener } = world(on, {
+  const { clock, log, setOpener, restart } = world(on, {
     opener: 'sentinel',
     entries: {
-      [key]: { usage: saved, customUsd: 3, model: 'claude-sonnet-5-5', savedAt: 0, cwd: '/proj', opener: 'hello' },
+      [key]: { usage: { 'claude-sonnet-5-5': MILLION }, model: 'claude-sonnet-5-5', savedAt: 0, cwd: '/proj', opener: 'hello' },
     },
   })
 
   await clear($)
+  restart()
   setOpener('hello')
   await start($)
 
@@ -299,7 +408,7 @@ test('an entry stamped with its conversation reads back with its counts intact',
   // claim's stamp must not overwrite them, and it migrates the opener itself
   // to a digest so the text is not kept.
   expect(await shown($, /\$3\.00/)).toBe('$3.00')
-  expect(log.get(key)).toMatchObject({ usage: saved, cwd: '/proj' })
+  expect(log.get(key)).toMatchObject({ usage: { 'claude-sonnet-5-5': MILLION }, cwd: '/proj' })
   expect((log.get(key) as { opener?: string }).opener?.startsWith('v2:')).toBe(true)
   expect(JSON.stringify(log.get(key))).not.toContain('hello')
 
@@ -309,6 +418,21 @@ test('an entry stamped with its conversation reads back with its counts intact',
 
   expect(await shown($, /\$6\.00/)).toBe('$6.00')
   expect(log.sets).not.toContain(`${key}:2`)
+})
+
+test('a response whose model id cannot be a table key is not counted', async ($, on) => {
+  const { clock } = world(on, { usd: 0.5, entries: { rates: null } })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, '__proto__')
+  await clock.settle()
+
+  // Reading the row would take the table's prototype for the counts and turn
+  // every sum into NaN, so the response is left out altogether.
+  expect(await shown($, /^—$/)).toBe('—')
+  expect(await shown($, /\$0\.50/)).toBe('$0.50')
 })
 
 test('a malformed pricing.json warns once, not at every turn', async ($, on) => {
@@ -476,6 +600,8 @@ test('an entry from before savedAt is stamped so it can expire', async ($, on) =
   })
 
   await clear($)
+  // Pruning runs once a day per load: a day on from the last one.
+  await clock.advance(25 * 60 * 60_000)
   await start($)
   await clock.settle()
 
@@ -545,4 +671,356 @@ test('the model button cycles among the models that answered', async ($, on) => 
   expect((await ui.find({ type: 'Text', text: /· \/ 1M tokens/ }))?.text)
     .toBe('claude-opus-5-5 · / 1M tokens')
   await ui.unmount()
+})
+
+// ---- the menu ---------------------------------------------------------------
+
+test('a rate typed in the menu saves that field alone and reprices at once', async ($, on) => {
+  const { clock, log } = world(on)
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  expect(await shown($, /\$3\.00/)).toBe('$3.00')
+
+  const ui = await openMenu($)
+  await ui.input({ key: 'rate-input', text: '9' })
+  await clock.settle()
+
+  // Only `input` was typed for this model; the other three keep following
+  // the `sonnet` row the model is part of.
+  expect(settingsOf(log).rates?.currency).toBe('usd')
+  expect(settingsOf(log).rates?.models?.['claude-sonnet-5-5']).toEqual({ input: 9 })
+  expect((await ui.find({ type: 'Text', text: /\$9\.00/ }))?.text).toBe('$9.00')
+  expect((await ui.find({ key: 'rate-output' }))?.text).toContain('15')
+  await ui.unmount()
+})
+
+test('a rate that is not a number is refused', async ($, on) => {
+  const { clock, log, toasts } = world(on)
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  const ui = await openMenu($)
+  await ui.input({ key: 'rate-input', text: 'free' })
+  await ui.input({ key: 'rate-output', text: '-1' })
+  await clock.settle()
+
+  expect(JSON.stringify(toasts)).toContain('non-negative number')
+  expect(settingsOf(log).rates?.models?.['claude-sonnet-5-5']).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /\$3\.00/ }))?.text).toBe('$3.00')
+  await ui.unmount()
+})
+
+test('a rate typed in the menu follows the currency switch', async ($, on) => {
+  const { clock } = world(on)
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  const ui = await openMenu($)
+  await ui.press({ key: 'cur-cny' })
+  await clock.settle()
+
+  // The row was typed under $: under ¥ it is 7.2 times the number, in the
+  // field as well as in the cost.
+  expect((await ui.find({ type: 'Text', text: /¥21\.60/ }))?.text).toBe('¥21.60')
+  expect((await ui.find({ key: 'rate-input' }))?.text).toContain('21.6')
+
+  await ui.press({ key: 'cur-usd' })
+  await clock.settle()
+
+  expect((await ui.find({ type: 'Text', text: /\$3\.00/ }))?.text).toBe('$3.00')
+  await ui.unmount()
+})
+
+test('a rate typed under ¥ is saved in yuan and shows in dollars under $', async ($, on) => {
+  const { clock, log } = world(on)
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  const ui = await openMenu($)
+  await ui.press({ key: 'cur-cny' })
+  await ui.input({ key: 'rate-input', text: '36' })
+  await clock.settle()
+
+  expect(settingsOf(log).rates?.currency).toBe('cny')
+  expect(settingsOf(log).rates?.models?.['claude-sonnet-5-5']).toEqual({ input: 36 })
+  expect((await ui.find({ type: 'Text', text: /¥36\.00/ }))?.text).toBe('¥36.00')
+
+  // ¥36 per million is $5 at 7.2, not $36 shown under a dollar sign.
+  await ui.press({ key: 'cur-usd' })
+  await clock.settle()
+
+  expect((await ui.find({ type: 'Text', text: /\$5\.00/ }))?.text).toBe('$5.00')
+  expect((await ui.find({ key: 'rate-input' }))?.text).toContain('5')
+  await ui.unmount()
+})
+
+test('each setting saved from the menu leaves the others as they were', async ($, on) => {
+  const { clock, log } = world(on)
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  const ui = await openMenu($)
+  await ui.press({ key: 'f-tps' })
+  await ui.input({ key: 'rate-input', text: '9' })
+  await ui.press({ key: 'cur-cny' })
+  await ui.input({ key: 'fx', text: '8' })
+  await clock.settle()
+
+  const settings = settingsOf(log)
+
+  expect(settings.fields?.tps).toBe(false)
+  expect(settings.fields?.ttft).toBe(true)
+  // Typed while $ was chosen, so the row is dollars whatever is shown now.
+  expect(settings.rates?.currency).toBe('usd')
+  expect(settings.rates?.models?.['claude-sonnet-5-5']).toEqual({ input: 9 })
+  expect(settings.currency).toBe('cny')
+  expect(settings.exchangeRate).toBe(8)
+  // $9 per million at 8 yuan to the dollar.
+  expect((await ui.find({ type: 'Text', text: /¥72\.00/ }))?.text).toBe('¥72.00')
+  await ui.unmount()
+})
+
+test('reset rates drops what the menu saved and the ledger prices again', async ($, on) => {
+  const { clock, log } = world(on, { usd: 0.5 })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  const ui = await openMenu($)
+  await ui.input({ key: 'rate-input', text: '9' })
+  await clock.settle()
+
+  expect((await ui.find({ type: 'Text', text: /\$9\.00/ }))?.text).toBe('$9.00')
+
+  await ui.press({ key: 'reset-rates' })
+  await clock.settle()
+
+  expect(settingsOf(log).rates).toBeNull()
+  expect((await ui.find({ type: 'Text', text: /\$0\.50/ }))?.text).toBe('$0.50')
+  await ui.unmount()
+})
+
+test('the fx field takes a positive number and refuses the rest', async ($, on) => {
+  const { clock, log, toasts } = world(on, {
+    usd: 0.5,
+    entries: { rates: null, currency: 'cny', exchangeRate: 7.2 },
+  })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  expect(await shown($, /¥3\.60/)).toBe('¥3.60')
+
+  const ui = await openMenu($)
+  await ui.input({ key: 'fx', text: '0' })
+  await clock.settle()
+
+  expect(JSON.stringify(toasts)).toContain('positive number')
+  // The refused value leaves the saved rate as it was.
+  expect(settingsOf(log).exchangeRate).toBe(7.2)
+
+  await ui.input({ key: 'fx', text: '8' })
+  await clock.settle()
+
+  // The ledger's $0.50 at 8 yuan to the dollar.
+  expect(settingsOf(log).exchangeRate).toBe(8)
+  expect((await ui.find({ type: 'Text', text: /¥4\.00/ }))?.text).toBe('¥4.00')
+  await ui.unmount()
+})
+
+test('the reading switches are saved for the other sessions', async ($, on) => {
+  const { clock, log } = world(on)
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  const ui = await openMenu($)
+  await ui.press({ key: 'f-ttft' })
+  await clock.settle()
+
+  expect(settingsOf(log).fields?.ttft).toBe(false)
+  expect(await ui.find({ type: 'Text', text: /TTFT/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('what another session saved reaches this one on the next tick', async ($, on) => {
+  const { clock, log } = world(on, { usd: 0.5 })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  expect(await shown($, /\$3\.00/)).toBe('$3.00')
+
+  // Another session dropped its rates and chose yuan at 8. Nothing in this
+  // session does anything: three seconds on, the timer's tick reads the
+  // store once and reprices. The ledger's $0.50 at 8 yuan to the dollar.
+  log.put('settings', { version: 1, fields: null, rates: null, currency: 'cny', exchangeRate: 8 })
+  await clock.advance(3000)
+  await macrotask()
+  await clock.settle()
+
+  expect(await shown($, /¥4\.00/)).toBe('¥4.00')
+})
+
+// ---- /clear while the store is busy -----------------------------------------
+
+// A store whose reads and writes can be held, so a test can land a /clear in
+// the middle of one.
+function gatedWorld(on: On, resumed: boolean) {
+  const clock = mock.clock(on)
+  const map = new Map<string, unknown>([['rates', RATES]])
+  const deletes: string[] = []
+  let shouldHold: (key: string, op: 'get' | 'set') => boolean = () => false
+  let release: () => void = () => undefined
+  let reached: () => void = () => undefined
+  const waiting = new Promise<void>(resolve => {
+    reached = resolve
+  })
+
+  const hold = (): Promise<void> => new Promise<void>(resolve => {
+    release = resolve
+    reached()
+  })
+
+  on('store.get', async (_$, e) => {
+    if (shouldHold(e.key, 'get')) {
+      await hold()
+    }
+
+    return { value: map.get(e.key) ?? null }
+  })
+  on('store.set', async (_$, e) => {
+    if (shouldHold(e.key, 'set')) {
+      await hold()
+    }
+
+    map.set(e.key, e.value)
+
+    return { value: undefined }
+  })
+  on('store.delete', (_$, e) => {
+    map.delete(e.key)
+    deletes.push(e.key)
+
+    return { value: undefined }
+  })
+  on('store.keys', () => ({ value: [...map.keys()] }))
+  on('session.cwd', () => ({ value: '/proj' }))
+  on('session.messages', () => ({
+    value: resumed
+      ? [{ role: 'user', text: 'hello', toolUses: [] }, { role: 'assistant', text: 'ok', toolUses: [] }]
+      : [{ role: 'user', text: 'hello', toolUses: [] }],
+  }))
+  on('session.usage', () => ({ value: { ...USAGE, cost: { usd: 0 } } }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_$, e) {
+    yield { kind: 'text', index: 0, text: 'ok' }
+    yield { kind: 'stop', stopReason: 'end_turn', usage: counts(e.model, 1_000_000, 0) }
+
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+
+  return {
+    clock,
+    deletes,
+    get: (key: string) => map.get(key),
+    put: (key: string, value: unknown) => {
+      map.set(key, value)
+    },
+    holdWhen: (test: (key: string, op: 'get' | 'set') => boolean) => {
+      shouldHold = test
+    },
+    waiting,
+    release: () => release(),
+  }
+}
+
+test('a write already on its way when /clear lands does not come back', async ($, on) => {
+  const base = `reading:${hashText('/proj\nhello')}`
+  const store = gatedWorld(on, false)
+  let writes = 0
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+
+  // The first write under the conversation's key after this point is the
+  // counts themselves; the claim was made when the session started.
+  store.holdWhen((key, op) => op === 'set' && key.startsWith('reading:') && ++writes === 1)
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await store.waiting
+
+  const clearing = clear($)
+  await Promise.resolve()
+  await Promise.resolve()
+  store.release()
+  await clearing
+  await store.clock.settle()
+
+  // /clear waits for the write in flight, then deletes: the entry is gone.
+  expect(store.get(base)).toBeUndefined()
+  expect(store.deletes).toContain(base)
+})
+
+test('a restore already on its way when /clear lands does not merge back', async ($, on) => {
+  const base = `reading:${hashText('/proj\nhello')}`
+  const store = gatedWorld(on, true)
+  let gets = 0
+
+  await clear($)
+  store.put(base, { usage: { 'claude-sonnet-5-5': MILLION }, model: 'claude-sonnet-5-5', savedAt: 0 })
+
+  // The second read under the conversation's key is the stored entry; the
+  // first is the slot lookup that precedes the claim.
+  store.holdWhen((key, op) => op === 'get' && key.startsWith('reading:') && ++gets === 2)
+  const starting = start($)
+  await store.waiting
+
+  const clearing = clear($)
+  await Promise.resolve()
+  await Promise.resolve()
+  store.release()
+  await starting
+  await clearing
+  await store.clock.settle()
+
+  // The counts the restore was carrying belong to the chat that ended.
+  expect(await shown($, /^—$/)).toBe('—')
+  expect(store.get(base)).toBeUndefined()
 })

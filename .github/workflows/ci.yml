@@ -8,13 +8,19 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The version the plugin is known to work on, and whatever is current:
+        # a break on `latest` says the engine moved on, not that the plugin did.
+        cli: ['2.1.335', 'latest']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Install Claude Code
-        run: npm install -g @anthropic-ai/claude-code
+        run: npm install -g @anthropic-ai/claude-code@${{ matrix.cli }}
       - name: Validate the plugin
         run: claude plugin validate --strict .
       - name: Run the plugin tests

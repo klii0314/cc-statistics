@@ -123,3 +123,12 @@ test('a prototype key is not a model row', () => {
 
   expect(table !== null && Object.keys(table)).toEqual(['good'])
 })
+
+test('a response on a prototype key is not counted', () => {
+  // Reading the row would take the table's prototype for the previous counts
+  // and turn every sum into NaN, so the response is left out altogether.
+  const table = addUsage({}, { model: '__proto__', ...COUNTS })
+
+  expect(Object.keys(table)).toEqual([])
+  expect(totalsOf(table)).toEqual({ input: 0, cached: 0, output: 0 })
+})

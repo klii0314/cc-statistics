@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.1 — 2026-12-08
+
+- TPS no longer reads in the thousands when a reply arrives in one burst —
+  the engine's non-streaming fallback, or a proxy buffering the server-sent
+  events. A rate too fast for the stream window to be real is taken over the
+  whole request instead, and the live estimate follows the same guard.
+
 ## 0.12.0 — 2026-12-06
 
 - A chat that has not answered yet no longer adopts the counts of an older

@@ -25,7 +25,7 @@ import {
   sameRates,
   SETTINGS_SYNC_MS,
 } from './prefs'
-import { EMPTY, priceWith, READING_SHAPE, turnDelta } from './reading'
+import { EMPTY, priceWith, READING_SHAPE, speedOf, turnDelta } from './reading'
 import { checkForUpdate, resetUpdateCheck, updateTargetId } from './update'
 import { addUsage, estimateTokens, mergeTables } from './usage'
 import { renderBand } from './view'
@@ -460,11 +460,13 @@ export const register: Register = on => {
             await update($, reading, row => ({ ...row, ttftMs, isStreaming: true }))
           } else if (chunks % LIVE_EVERY === 0) {
             // A live estimate: weighted characters over the stream's elapsed
-            // time, which the stop chunk's counted tokens replace.
-            const elapsedMs = (await $.clock.now()) - firstAt
+            // time, which the stop chunk's counted tokens replace. A burst has
+            // no stream to time, so it is rated over the whole request instead.
+            const now = await $.clock.now()
+            const streamMs = now - firstAt
+            const tps = speedOf(estimated, streamMs, now - sentAt)
 
-            if (elapsedMs >= 400) {
-              const tps = estimated / (elapsedMs / 1000)
+            if (streamMs >= 400 && tps !== null) {
               await update($, reading, row => ({ ...row, tps, isStreaming: true }))
             }
           }
@@ -484,10 +486,10 @@ export const register: Register = on => {
           }
 
           const outputTokens = reported?.output_tokens ?? null
-          const windowMs = stoppedAt - (firstAt ?? sentAt)
-          const tps = outputTokens !== null && windowMs > 0
-            ? outputTokens / (windowMs / 1000)
-            : null
+          const streamMs = firstAt === null ? null : stoppedAt - firstAt
+          // A reply that arrived in one burst is rated over the whole request:
+          // its stream window says nothing about how fast it was generated.
+          const tps = speedOf(outputTokens, streamMs, stoppedAt - sentAt)
           const ttftMs = firstAt === null ? null : firstAt - sentAt
           const active = pricingState.active
 

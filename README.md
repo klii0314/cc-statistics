@@ -13,7 +13,7 @@ TTFT 1.24s   TPS 52.3 token/s   tokens 1.54M   cache 88.40%   turn $0.0042   ses
 | Reading | Meaning |
 | --- | --- |
 | `TTFT` | From the request leaving to the first token (thinking tokens count). `…` while it waits, `—` before the first response. |
-| `TPS` | Output speed in `token/s`. Live while streaming (an estimate refreshed every 32 chunks), corrected at the end of the response with the API's `output_tokens`. |
+| `TPS` | Output speed in `token/s`. Live while streaming (an estimate refreshed every 32 chunks), corrected at the end of the response with the API's `output_tokens`. A reply that arrives in one burst (a non-streaming fallback, a proxy buffering the events) is rated over the whole request instead. |
 | `tokens` | Tokens the session has moved: prompt tokens (uncached + cache-written + cache-read) plus output, summed from each response's usage. Two decimals, `52.11M`. |
 | `cache` | Cache hit rate: `cache_read_input_tokens ÷ all prompt tokens`, two decimals. |
 | `turn` | What the current turn has cost so far. |

@@ -509,6 +509,88 @@ test('the stream dates the first token and the stop counts the speed', async ($,
   expect(await shown($, /\$0\.50/)).toBe('$0.50')
 })
 
+test('a reply handed over in one burst is rated over the whole request', async ($, on) => {
+  const clock = mock.clock(on)
+  memoryStore(on)
+
+  on('session.cwd', () => ({ value: '/proj' }))
+  on('session.messages', () => ({ value: [{ role: 'user', text: 'hello', toolUses: [] }] }))
+  on('session.usage', () => ({ value: { ...USAGE, cost: { usd: 0.5 } } }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_$, e) {
+    // The request takes two seconds, then a non-streaming fallback or a
+    // buffering proxy hands the whole reply over: text and stop 5 ms apart.
+    await clock.advance(2000)
+    yield { kind: 'text', index: 0, text: 'ok' }
+    await clock.advance(5)
+    yield { kind: 'stop', stopReason: 'end_turn', usage: counts(e.model, 100, 1000) }
+
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+
+  // 1000 tokens over the 2.005s request, not over the 5ms burst: 499, not the
+  // 200,000 the stream window would have said.
+  expect(await shown($, /499 token\/s/)).toBe('499 token/s')
+})
+
+test('a burst does not spike the live estimate', async ($, on) => {
+  const clock = mock.clock(on)
+  memoryStore(on)
+
+  on('session.cwd', () => ({ value: '/proj' }))
+  on('session.messages', () => ({ value: [{ role: 'user', text: 'hello', toolUses: [] }] }))
+  on('session.usage', () => ({ value: { ...USAGE, cost: { usd: 0.5 } } }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_$, e) {
+    // The reply only starts arriving after two seconds, then its chunks
+    // trickle over 600 ms — far too short for the 800 tokens they carry.
+    await clock.advance(2000)
+
+    for (let i = 0; i < 31; i += 1) {
+      yield { kind: 'text', index: 0, text: 'x'.repeat(100) }
+    }
+
+    await clock.advance(600)
+    yield { kind: 'text', index: 0, text: 'x'.repeat(100) }
+    await clock.advance(5)
+    yield { kind: 'stop', stopReason: 'end_turn', usage: counts(e.model, 100, 1000) }
+
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+
+  const stream = $.turn.step({ turnId: 't1', index: 0, model: 'claude-sonnet-5-5', messageCount: 1 })
+
+  // The 32nd chunk refreshes the estimate: 800 tokens over the whole 2.6s
+  // request rather than over its 600ms trickle, which would read as ~1,300.
+  for (let i = 0; i < 32; i += 1) {
+    await stream.next()
+  }
+
+  expect(await shown($, /308 token\/s/)).toBe('308 token/s')
+
+  for (let i = 0; i < 2; i += 1) {
+    await stream.next()
+  }
+
+  // The stop's counted tokens over the whole request: 1000 / 2.605s.
+  expect(await shown($, /384 token\/s/)).toBe('384 token/s')
+})
+
 test('pricing.json dollar rates are converted under ¥', async ($, on) => {
   const { clock } = world(on, {
     entries: { rates: null, currency: 'cny', exchangeRate: 7.2 },

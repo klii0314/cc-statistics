@@ -39,6 +39,35 @@ export function rate(tps: number): string {
   return tps >= 100 ? tps.toFixed(0) : tps.toFixed(1)
 }
 
+// No Claude model answers faster than this. A faster figure means the tokens
+// did not arrive over the measured window — the reply came in one burst, as
+// the engine's non-streaming fallback and a proxy buffering the events both
+// deliver it — not that the model was that quick.
+export const PLAUSIBLE_TPS = 600
+
+/**
+ * Output speed over the streamed window, or over the whole request when that
+ * window cannot be trusted: a reply handed over in one burst was generated
+ * before its first chunk reached the hook, so timing it would divide a whole
+ * reply by the few milliseconds the burst took.
+ */
+export function speedOf(
+  outputTokens: number | null,
+  streamMs: number | null,
+  requestMs: number,
+): number | null {
+  if (outputTokens === null || requestMs <= 0) {
+    return null
+  }
+
+  const streamed = streamMs !== null
+    && streamMs > 0
+    && outputTokens / (streamMs / 1000) <= PLAUSIBLE_TPS
+  const windowMs = streamed ? streamMs : requestMs
+
+  return windowMs > 0 ? outputTokens / (windowMs / 1000) : null
+}
+
 export function money(amount: number, symbol: string): string {
   if (amount === 0) {
     return `${symbol}0.00`

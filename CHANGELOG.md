@@ -1,5 +1,136 @@
 # Changelog
 
+## 0.13.7 — 2026-12-14
+
+- Chats in the same directory with identical opening messages now have
+  separate totals. Resume and `/clear` identify the chat by its opening
+  message UUID, falling back to the session ID if necessary.
+- A single matching legacy record is bound to the resumed chat. If several
+  records match, the plugin leaves them untouched and counts new replies
+  separately.
+
+## 0.13.6 — 2026-12-14
+
+- The band keeps counting and saving response tokens when the engine's cost
+  ledger is unavailable.
+- Resuming a conversation finds its entry even if an earlier slot expired or
+  was cleared. The first turn after `/clear` reserves a fresh slot before the
+  answer arrives. A late restore keeps the model that just answered.
+- Switching currencies clears unfinished rate edits so they cannot be saved
+  in the wrong unit. The exchange rate draft survives.
+- A timed-out update check can no longer change the installation targeted by
+  the button. GitHub lookups check the repository host and path, and the band
+  accounts for both button edges when deciding where to wrap.
+
+## 0.13.5 — 2026-12-09
+
+- Narrow readings use a two-space gap instead of three, and the continuation
+  lines account for the menu button's rendered pill, so they line up under the
+  first reading. At 78 columns all five shorter readings fit with `turn` on
+  the first line, and the waiting-readings line fits all six.
+
+## 0.13.4 — 2026-12-09
+
+- The narrow line uses the full width the surface reports instead of reserving
+  a column for the band's right padding. When TTFT and TPS are still dashes,
+  all six readings — including `session` — fit on one 80-column line.
+
+## 0.13.3 — 2026-12-09
+
+- The by-model list aligns model names, token counts and costs into columns,
+  the currency row no longer leaves blank fx gaps under `$`, and the rate
+  labels sit closer to their inputs.
+
+## 0.13.2 — 2026-12-09
+
+- The narrow band packs its readings into as many lines as the width needs,
+  each aligned under the first reading. At 40 columns it draws three short
+  lines instead of two overfull ones, and the update button gets its own
+  aligned line when it does not fit beside the last reading.
+- The narrow menu stacks its field toggles, currency/model row and rate fields
+  instead of squeezing one row, and uses `reset` instead of `reset rates`.
+
+## 0.13.1 — 2026-12-09
+
+- A later step of a turn now waits with `…` instead of showing the previous
+  request's TTFT and TPS until its first token arrives.
+- A rate typed in the menu merges against the shared record as it is when the
+  write lands, so a rate another session saved for a different model survives.
+- A custom-priced session cost no longer survives as a ledger amount when the
+  ledger has no figure: under `¥` that amount was converted a second time.
+- A stored total that could not be read back is not overwritten by this load's
+  counts; the next settled response tries again.
+- A model key must be a string, an inherited `Object.prototype` name is not a
+  key, and an older save whose model id cannot hold a row folds into `unknown`.
+- A conversation whose transcript arrived only after `session.start` still
+  restores its stored total instead of overwriting it.
+- `/clear` names its stored entry before the engine empties the transcript, so
+  it is deleted even when this load never priced the conversation; the menu's
+  fields, rates, currency and fx survive a clear or resume.
+- A load that never saw `session.start` applies the shared settings at its
+  first turn, and a settings read that fails no longer reads as "everything
+  cleared".
+- Menu rows merge in a stable order, so typing a broad key after an exact one
+  no longer zeroes the exact row's untyped fields.
+- `pricing.json` reads its currency name regardless of case or spaces and warns
+  once when it names a unit it does not know.
+- A custom-priced turn keeps a ledger baseline, so resetting the rates mid-turn
+  still leaves a turn cost rather than a dash.
+- Resetting rates also keeps the ledger baseline when the engine reports no
+  cost, and a figure from the menu's rates is never shown as a ledger amount.
+- `999,999` tokens show as `1.00M`, and a nonzero cost below `$0.0001` shows as
+  `<$0.0001` instead of looking free.
+- A closed menu is no longer built or repriced, its by-model list is capped,
+  and the width sum accounts for the first shown label's trimmed spaces.
+- The update button remembers the install scope and refuses a second press or
+  a missing target instead of running a scope-less update.
+- Path helpers have Windows and POSIX unit tests; the README explains the
+  dev-folder caveat, the multiplier over menu rates, and cache token semantics.
+- A typed rate replaces a file row that differs only by case, and same-length
+  substring rows resolve the same way whatever order they were typed in.
+- A live usage object that omits a cache count adds only the counts it has,
+  instead of turning the row into NaN.
+- A rate write uses the shared record's current fx and no longer resurrects
+  rows another session cleared.
+- The by-model list stays within the surface's rows, keeps the model whose
+  rates are being edited visible, and truncates by display width.
+- The update check prefers the install copy the band runs from, and a second
+  press can neither clear a pre-existing updating flag nor spawn a second
+  process.
+- `/clear` waits for an in-flight restore's slot claim and drops writes that
+  start during the ending window, so a late write cannot recreate the entry.
+- A response still streaming when `/clear` lands stops its bookkeeping at the
+  generation change instead of writing the old chat's counts into the new one.
+- `turn.start` bounds its store reads and settles queued settings writes before
+  re-reading them, so a slow store cannot hold the first request and a pending
+  menu write is not overwritten.
+- A timer registration that fails leaves the sync flag unset, so the next
+  event retries it.
+- `/clear` re-reads the slot after a slow claim settles, so even a new chat's
+  entry cannot survive the clear.
+- A completion captures its generation before `next` and every row update
+  re-checks it when applied; a clear during the handler's awaits cannot write
+  the old turn into the new conversation.
+- A rate typed after the shared record's fx moved reprices this row from the
+  merged record, not the stale local fx.
+- The legacy currency stamp and migration no longer refill rates a record
+  explicitly cleared.
+- TPS ignores a negative or non-numeric `output_tokens` instead of rendering a
+  negative or NaN rate.
+- Update path comparison treats `/` and `\` (and Windows case) as the same
+  path; display width counts BMP symbols and the ☰ glyph in the band width.
+
+## 0.13.0 — 2026-12-09
+
+- `pricing.json` is read from `~/.claude/plugins/cc-statistics/pricing.json`
+  first, a location a plugin update does not replace. The install copy still
+  works, with one notice naming the stable path to move the file to.
+- A `pricing.json` that only sets `multiplier` now scales the session cost from
+  the first reading, not only once a response's stop chunk arrives.
+- A failed band state read or write can no longer surface as a failed session,
+  turn or response: each hook keeps its reading work contained, logs one line
+  and lets the reply stream on.
+
 ## 0.12.1 — 2026-12-08
 
 - TPS no longer reads in the thousands when a reply arrives in one burst —

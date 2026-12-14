@@ -3,7 +3,7 @@ import type { EngineInterface } from 'claude-code'
 import type { Fields, Rates, Reading } from '../types'
 import { costOf, ratesFor } from './pricing'
 import type { Pricing } from './pricing'
-import { count, formatRate, money, percent, rate, seconds } from './reading'
+import { count, displayWidth, fitText, formatRate, money, percent, rate, seconds } from './reading'
 import { totalsOf } from './usage'
 
 /** What the band draws with; the engine resolves it for each render. */
@@ -30,6 +30,8 @@ export type BandProps = {
   effective: Pricing | null
   /** The columns the band has to draw in. */
   bodyColumns: number
+  /** The rows the surface gives the band, so the menu can stay inside them. */
+  maxRows: number
   actions: BandActions
 }
 
@@ -38,8 +40,17 @@ export type BandProps = {
 // padding. The name gets what is left, within reason.
 const MENU_ROW_COLUMNS = 44
 const NAME_ROOM = 24
+// A model list that grows without bound would push the rate fields off the
+// surface; the busiest few are shown and the rest are counted.
+const BY_MODEL_ROWS = 4
+// Two spaces separate adjacent readings on a narrow line; packStats,
+// lastWidth and renderNarrowLine all share this so packing never drifts from
+// what is drawn.
+const NARROW_SEP = 2
+// Each button adds a cell on either side of its label.
+const BUTTON_EDGES = 2
 
-function renderMenu({ ui, row, effective, bodyColumns, actions }: BandProps) {
+function renderMenu({ ui, row, effective, bodyColumns, maxRows, actions }: BandProps) {
   const { Box, Button, Input, Text } = ui
   const f = row.fields
 
@@ -62,9 +73,7 @@ function renderMenu({ ui, row, effective, bodyColumns, actions }: BandProps) {
   }
 
   const nameRoom = Math.max(8, Math.min(NAME_ROOM, bodyColumns - MENU_ROW_COLUMNS))
-  const model = row.model === null
-    ? '—'
-    : row.model.length > nameRoom ? `${row.model.slice(0, nameRoom - 1)}…` : row.model
+  const model = row.model === null ? '—' : fitText(row.model, nameRoom)
 
   // What each model has moved and, when the plugin prices the responses,
   // what it cost. Sorted by tokens so the busiest models read first.
@@ -79,100 +88,205 @@ function renderMenu({ ui, row, effective, bodyColumns, actions }: BandProps) {
       return { name, tokens: totals.input + totals.output, cost }
     })
     .sort((a, b) => b.tokens - a.tokens)
+  // The menu has five fixed rows besides the model list. Keep the list inside
+  // what the surface gives the band, and always keep the model whose rates are
+  // being edited visible by replacing the last busy row rather than growing.
+  const modelCap = Math.max(2, Math.min(BY_MODEL_ROWS, maxRows - 6))
+  const top = byModel.slice(0, modelCap)
+  const selected = row.model === null || top.some(entry => entry.name === row.model)
+    ? undefined
+    : byModel.find(entry => entry.name === row.model)
+  const modelsShown = selected === undefined
+    ? top
+    : [...top.slice(0, Math.max(0, modelCap - 1)), selected]
+  const modelsHidden = byModel.length - modelsShown.length
 
   const symbol = row.currency === 'cny' ? '¥' : '$'
+  // One name column and one token column keep the numbers lined up, even
+  // when the model ids and counts have different widths.
+  const tokenWidth = Math.max(1, ...modelsShown.map(entry => displayWidth(count(entry.tokens))))
+  const tails = modelsShown.map(entry => {
+    const token = count(entry.tokens).padEnd(tokenWidth)
+
+    return `  ${token}${entry.cost === null ? '' : `  ${money(entry.cost, symbol)}`}`
+  })
+  const widestTail = tails.reduce((max, tail) => Math.max(max, displayWidth(tail)), 0)
+  const nameColumn = Math.max(8, Math.min(
+    Math.max(8, ...modelsShown.map(entry => displayWidth(entry.name))),
+    Math.max(8, bodyColumns - 2 - widestTail),
+  ))
+  // Below this width the menu stacks its controls rather than squeezing a
+  // row that no longer fits.
+  const narrow = bodyColumns < 68
+
+  const currencies = [
+    <Button
+      key="cur-usd"
+      label={`${row.currency === 'usd' ? '✓' : '·'} $`}
+      onPress={() => actions.setCurrency('usd')}
+    />,
+    <Button
+      key="cur-cny"
+      label={`${row.currency === 'cny' ? '✓' : '·'} ¥`}
+      onPress={() => actions.setCurrency('cny')}
+    />,
+  ]
+  const modelButton = <Button key="model" label="⟳" onPress={actions.cycleModel} />
+  const fxLabel = row.currency === 'cny' ? <Text key="fx-label" dimColor>fx</Text> : null
+  const fxInput = row.currency === 'cny'
+    ? (
+      <Input
+        key="fx"
+        value={row.drafts.fx ?? String(row.exchangeRate)}
+        onInput={value => actions.draftFx(value)}
+        onSubmit={value => actions.submitFx(value)}
+      />
+    )
+    : null
+
+  const toggleRow = (names: Array<keyof Fields>, key: string) => (
+    <Box key={key} gap="xs" paddingX={1}>
+      {names.map(name => (
+        <Button
+          key={`f-${name}`}
+          label={`${f[name] ? '✓' : '·'} ${name}`}
+          onPress={() => actions.toggleField(name)}
+        />
+      ))}
+    </Box>
+  )
+
+  const rateRow = (names: Array<keyof Rates>, key: string) => (
+    <Box key={key} gap="xs" paddingX={1}>
+      {names.flatMap(name => [
+        <Box key={`${name}-label`} width={10}><Text dimColor>{name}</Text></Box>,
+        <Input
+          key={`rate-${name}`}
+          value={rateText(name)}
+          onInput={value => actions.draftRate(name, value)}
+          onSubmit={value => actions.submitRate(name, value)}
+        />,
+      ])}
+    </Box>
+  )
 
   return (
     <Box flexDirection="column" gap="xs">
-      <Box gap="xs" paddingX={1}>
-        <Button key="f-ttft" label={`${f.ttft ? '✓' : '·'} ttft`} onPress={() => actions.toggleField('ttft')} />
-        <Button key="f-tps" label={`${f.tps ? '✓' : '·'} tps`} onPress={() => actions.toggleField('tps')} />
-        <Button key="f-tokens" label={`${f.tokens ? '✓' : '·'} tokens`} onPress={() => actions.toggleField('tokens')} />
-        <Button key="f-cache" label={`${f.cache ? '✓' : '·'} cache`} onPress={() => actions.toggleField('cache')} />
-        <Button key="f-turn" label={`${f.turn ? '✓' : '·'} turn`} onPress={() => actions.toggleField('turn')} />
-        <Button key="f-session" label={`${f.session ? '✓' : '·'} session`} onPress={() => actions.toggleField('session')} />
-      </Box>
-      <Box gap="sm" paddingX={1}>
-        <Button
-          key="cur-usd"
-          label={`${row.currency === 'usd' ? '✓' : '·'} $`}
-          onPress={() => actions.setCurrency('usd')}
-        />
-        <Button
-          key="cur-cny"
-          label={`${row.currency === 'cny' ? '✓' : '·'} ¥`}
-          onPress={() => actions.setCurrency('cny')}
-        />
-        <Text dimColor>
-          {`${model} · / 1M tokens`}
-        </Text>
-        <Button key="model" label="⟳" onPress={actions.cycleModel} />
-        {row.currency === 'cny' ? <Text dimColor>fx</Text> : <Text> </Text>}
-        {row.currency === 'cny'
-          ? (
-            <Input
-              key="fx"
-              value={row.drafts.fx ?? String(row.exchangeRate)}
-              onInput={value => actions.draftFx(value)}
-              onSubmit={value => actions.submitFx(value)}
-            />
-          )
-          : <Text> </Text>}
-        <Button key="reset-rates" label="reset rates" onPress={actions.resetRates} />
-      </Box>
+      {narrow
+        ? [
+          toggleRow(['ttft', 'tps', 'tokens'], 'fields-1'),
+          toggleRow(['cache', 'turn', 'session'], 'fields-2'),
+        ]
+        : toggleRow(['ttft', 'tps', 'tokens', 'cache', 'turn', 'session'], 'fields')}
+      {narrow
+        ? (
+          <Box flexDirection="column" gap="xs">
+            <Box gap="xs" paddingX={1}>
+              {currencies}
+              <Text dimColor>
+                {`${model} · / 1M tokens`}
+              </Text>
+              {modelButton}
+            </Box>
+            <Box gap="xs" paddingX={1}>
+              {fxLabel}
+              {fxInput}
+              <Button key="reset-rates" label="reset" onPress={actions.resetRates} />
+            </Box>
+          </Box>
+        )
+        : (
+          <Box gap="sm" paddingX={1}>
+            {currencies}
+            <Text dimColor>
+              {`${model} · / 1M tokens`}
+            </Text>
+            {modelButton}
+            {fxLabel}
+            {fxInput}
+            <Button key="reset-rates" label="reset rates" onPress={actions.resetRates} />
+          </Box>
+        )}
       <Box flexDirection="column" paddingX={1}>
         <Text dimColor>by model</Text>
         {byModel.length === 0
           ? <Text dimColor>—</Text>
-          : byModel.map(entry => (
-            <Text key={`m-${entry.name}`} dimColor>
-              {`${entry.name}  ${count(entry.tokens)}${entry.cost === null ? '' : `  ${money(entry.cost, symbol)}`}`}
-            </Text>
-          ))}
+          : modelsShown.map((entry, index) => {
+            const name = fitText(entry.name, nameColumn)
+            const padded = `${name}${' '.repeat(Math.max(0, nameColumn - displayWidth(name)))}`
+
+            return (
+              <Text key={`m-${entry.name}`} dimColor>
+                {`${padded}${tails[index] ?? ''}`}
+              </Text>
+            )
+          })}
+        {modelsHidden > 0
+          ? <Text dimColor>{`… ${modelsHidden} more`}</Text>
+          : null}
       </Box>
-      <Box gap="xs" paddingX={1}>
-        <Box width={12}><Text dimColor>input</Text></Box>
-        <Input
-          key="rate-input"
-          value={rateText('input')}
-          onInput={value => actions.draftRate('input', value)}
-          onSubmit={value => actions.submitRate('input', value)}
-        />
-        <Box width={12}><Text dimColor>output</Text></Box>
-        <Input
-          key="rate-output"
-          value={rateText('output')}
-          onInput={value => actions.draftRate('output', value)}
-          onSubmit={value => actions.submitRate('output', value)}
-        />
-      </Box>
-      <Box gap="xs" paddingX={1}>
-        <Box width={12}><Text dimColor>cacheRead</Text></Box>
-        <Input
-          key="rate-cacheRead"
-          value={rateText('cacheRead')}
-          onInput={value => actions.draftRate('cacheRead', value)}
-          onSubmit={value => actions.submitRate('cacheRead', value)}
-        />
-        <Box width={12}><Text dimColor>cacheWrite</Text></Box>
-        <Input
-          key="rate-cacheWrite"
-          value={rateText('cacheWrite')}
-          onInput={value => actions.draftRate('cacheWrite', value)}
-          onSubmit={value => actions.submitRate('cacheWrite', value)}
-        />
-      </Box>
+      {narrow
+        ? [
+          rateRow(['input'], 'rate-line-input'),
+          rateRow(['output'], 'rate-line-output'),
+          rateRow(['cacheRead'], 'rate-line-cacheRead'),
+          rateRow(['cacheWrite'], 'rate-line-cacheWrite'),
+        ]
+        : [
+          rateRow(['input', 'output'], 'rate-line-1'),
+          rateRow(['cacheRead', 'cacheWrite'], 'rate-line-2'),
+        ]}
     </Box>
   )
 }
 
+/** One reading as the narrow layout packs it. */
+export type StatCell = {
+  key: string
+  label: string
+  value: string
+  color: string
+  /** The columns the label and value take together. */
+  width: number
+}
+
 /**
- * The band: the readings on one line (or two when they do not fit) and the
- * menu under them when it is open. Nothing here reads or writes state: the
- * row and the actions come in, the tree goes out.
+ * Packs readings into lines that fit `bodyColumns`, starting every line at
+ * `indent`. A reading is never split; one wider than the surface takes its own
+ * line. The first line's indent includes the menu button.
+ */
+export function packStats(cells: StatCell[], bodyColumns: number, indent: number): StatCell[][] {
+  const lines: StatCell[][] = []
+  let line: StatCell[] = []
+  let width = indent
+
+  for (const cell of cells) {
+    const add = (line.length === 0 ? 0 : NARROW_SEP) + cell.width
+
+    if (line.length > 0 && width + add > bodyColumns) {
+      lines.push(line)
+      line = []
+      width = indent
+    }
+
+    width += (line.length === 0 ? 0 : NARROW_SEP) + cell.width
+    line.push(cell)
+  }
+
+  if (line.length > 0) {
+    lines.push(line)
+  }
+
+  return lines
+}
+
+/**
+ * The band: the readings on one line (or packed into more when they do not
+ * fit) and the menu under them when it is open. Nothing here reads or writes
+ * state: the row and the actions come in, the tree goes out.
  */
 export function renderBand(props: BandProps) {
-  const { ui, row, effective, bodyColumns, actions } = props
+  const { ui, row, bodyColumns, actions } = props
   const { Box, Button, Text } = ui
   const f = row.fields
   const ttft = row.ttftMs !== null ? seconds(row.ttftMs) : row.isStreaming ? '…' : '—'
@@ -204,10 +318,11 @@ export function renderBand(props: BandProps) {
       />
     )
 
-  const menu = renderMenu(props)
+  // A closed menu costs nothing to draw: it is not built at all.
+  const menu = row.isMenuOpen ? renderMenu(props) : null
 
   // Every reading is a label and a value; the wide row shows them all, and
-  // the narrow one splits them across two lines. Building both from the
+  // the narrow one packs them into lines. Building both from the
   // same list keeps the two layouts from drifting apart.
   const stats: Array<[string, boolean, string, string, string]> = [
     ['ttft', f.ttft, 'TTFT ', ttft, 'claude'],
@@ -217,6 +332,31 @@ export function renderBand(props: BandProps) {
     ['turn', f.turn, '   turn ', turn, 'warning'],
     ['session', f.session, '   session ', session, 'success'],
   ]
+  // The narrow layout packs the visible readings itself, so a 40-column
+  // surface gets short, aligned lines instead of two overfull ones.
+  const cells: StatCell[] = stats
+    .filter(([, visible]) => visible)
+    .map(([key, , label, value, color]) => {
+      const text = label.trimStart()
+
+      return { key, label: text, value, color, width: displayWidth(text) + displayWidth(value) }
+    })
+  // The menu button's rendered pill is wider than its ☰ label; the first
+  // reading starts after that pill and two spaces. The continuation lines use
+  // the same offset, so they line up under it.
+  const iconRoom = displayWidth('☰') + BUTTON_EDGES + 2
+  const indent = 1 + iconRoom
+  // Use the whole width the surface reports: reserving a column for the
+  // right padding pushed a short-reading line's session onto its own line at
+  // the 80-column boundary even though it fit.
+  const room = Math.max(1, bodyColumns)
+  const packed = packStats(cells, room, indent)
+  const lines: StatCell[][] = packed.length > 0 ? packed : [[]]
+  const actionText = updateLabel === null ? null : (row.isUpdating ? 'updating…' : updateLabel)
+  const last = lines[lines.length - 1] ?? []
+  const lastWidth = indent + last.reduce((sum, cell, index) => sum + (index === 0 ? 0 : NARROW_SEP) + cell.width, 0)
+  const actionWidth = actionText === null ? 1 : displayWidth(actionText) + BUTTON_EDGES
+  const actionFits = actionText !== null && lastWidth + 2 + actionWidth <= room
   // A hidden reading draws an empty Text, so the row's shape never changes;
   // the first one that shows starts the line flush, however many before it
   // are hidden.
@@ -243,12 +383,10 @@ export function renderBand(props: BandProps) {
     </Box>
   )
 
-  // Roughly the columns the wide row takes: the menu button, the two spaces
-  // after it, the two before the update slot, the update label itself, the
-  // Box's horizontal padding, and each shown label and value. Narrower, the
-  // costs move to line two.
-  const columns = '☰'.length + 2 + 2 + 2 + (updateLabel?.length ?? 1)
-    + stats.reduce((n, [, visible, label, value]) => n + (visible ? label.length + value.length : 0), 0)
+  // Wide rows have three spaces between readings and two before the
+  // update slot. The first visible reading starts flush with the indent.
+  const columns = indent + cells.reduce((sum, cell, index) =>
+    sum + (index === 0 ? 0 : 3) + cell.width, 0) + 2 + actionWidth + 1
 
   if (bodyColumns >= columns) {
     return row.isMenuOpen ? (
@@ -259,32 +397,52 @@ export function renderBand(props: BandProps) {
     ) : line
   }
 
-  const first = (
-    <Box paddingX={1}>
-      <Button key="more" label="☰" dimColor onPress={actions.toggleMenu} />
-      <Text>  </Text>
-      {statsOf(0, 4)}
+  // Each narrow line starts at the same column as the first line's readings:
+  // the menu button and its two spaces are replaced by a spacer of the same
+  // width below it.
+  const renderNarrowLine = (
+    lineCells: StatCell[],
+    first: boolean,
+    withAction: boolean,
+    key: string,
+  ) => (
+    <Box key={key} paddingX={1}>
+      {first
+        ? <Button key="more" label="☰" dimColor onPress={actions.toggleMenu} />
+        : <Text>{' '.repeat(iconRoom)}</Text>}
+      {first ? <Text>  </Text> : null}
+      {lineCells.flatMap((cell, index) => [
+        index === 0 ? null : <Text key={`${cell.key}-sep`}>{' '.repeat(NARROW_SEP)}</Text>,
+        <Text key={`${cell.key}-label`} dimColor>{cell.label}</Text>,
+        <Text key={`${cell.key}-value`} color={cell.color}>{cell.value}</Text>,
+      ])}
+      {withAction ? <Text>  </Text> : null}
+      {withAction ? action : null}
     </Box>
   )
 
-  const second = (
-    <Box paddingX={1}>
-      {statsOf(4, 6)}
-      <Text>  </Text>
-      {action}
-    </Box>
-  )
+  const narrow = lines.map((lineCells, index) => renderNarrowLine(
+    lineCells,
+    index === 0,
+    index === lines.length - 1 && actionFits,
+    `line-${index}`,
+  ))
+
+  if (actionText !== null && !actionFits) {
+    narrow.push(
+      <Box key="action-line" paddingX={1}>
+        <Text>{' '.repeat(iconRoom)}</Text>
+        {action}
+      </Box>,
+    )
+  }
 
   return row.isMenuOpen ? (
     <Box flexDirection="column" gap="sm">
-      {first}
-      {second}
+      {narrow}
       {menu}
     </Box>
   ) : (
-    <Box flexDirection="column">
-      {first}
-      {second}
-    </Box>
+    <Box flexDirection="column">{narrow}</Box>
   )
 }

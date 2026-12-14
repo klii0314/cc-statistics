@@ -65,7 +65,10 @@ function repoSlug(value: string): string | null {
 }
 
 function fromGithubUrl(url: string): string | null {
-  const match = url.match(/github\.com[/:]([^/]+)\/([^/?#]+)/i)
+  // Match the actual host and repository root, including Git's SCP syntax.
+  const match = url.trim().match(
+    /^(?:(?:https?|git|ssh|git\+ssh):\/\/(?:git@)?github\.com(?::\d+)?\/|(?:git@)?github\.com:)([^/?#]+)\/([^/?#]+)\/?(?:[?#].*)?$/i,
+  )
 
   if (match === null || match[1] === undefined || match[2] === undefined) {
     return null

@@ -62,15 +62,23 @@ export function addUsage(table: UsageTable, usage: UsageCounts & { model: string
     return table
   }
 
-  const prev = table[usage.model] ?? NO_COUNTS
+  // Only an own row is a previous count: an inherited name would read a
+  // function off the prototype and make every sum NaN.
+  const own = Object.prototype.hasOwnProperty.call(table, usage.model)
+    ? table[usage.model]
+    : undefined
+  const prev = own ?? NO_COUNTS
+  // A relay may omit a count it does not know; a missing or malformed field
+  // adds nothing rather than turning the whole row into NaN.
+  const added = (value: number | undefined): number => (isCount(value) ? value : 0)
 
   return {
     ...table,
     [usage.model]: {
-      input_tokens: prev.input_tokens + usage.input_tokens,
-      output_tokens: prev.output_tokens + usage.output_tokens,
-      cache_read_input_tokens: prev.cache_read_input_tokens + usage.cache_read_input_tokens,
-      cache_creation_input_tokens: prev.cache_creation_input_tokens + usage.cache_creation_input_tokens,
+      input_tokens: prev.input_tokens + added(usage.input_tokens),
+      output_tokens: prev.output_tokens + added(usage.output_tokens),
+      cache_read_input_tokens: prev.cache_read_input_tokens + added(usage.cache_read_input_tokens),
+      cache_creation_input_tokens: prev.cache_creation_input_tokens + added(usage.cache_creation_input_tokens),
     },
   }
 }
@@ -139,8 +147,13 @@ export function estimateTokens(text: string): number {
  * part was not kept then, so it rides the input rate.
  */
 export function legacyTable(tokens: Tokens, model: string | null): UsageTable {
+  // An older save named no model when it could not, and a hand-edited one may
+  // hold a key that would rewrite the table's prototype: both fold into
+  // `unknown` rather than becoming a row nothing can read.
+  const key = model !== null && isModelKey(model) ? model : 'unknown'
+
   return {
-    [model ?? 'unknown']: {
+    [key]: {
       input_tokens: Math.max(0, tokens.input - tokens.cached),
       output_tokens: tokens.output,
       cache_read_input_tokens: tokens.cached,

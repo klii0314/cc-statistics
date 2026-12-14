@@ -83,10 +83,12 @@ export function readRates(raw: unknown): Rates | null {
  * name anything at all (an empty key is contained in every id).
  */
 export function isModelKey(name: string): boolean {
-  return name !== ''
-    && name !== '__proto__'
-    && name !== 'constructor'
+  return typeof name === 'string'
+    && name !== ''
     && name !== 'prototype'
+    // Every inherited Object name (`toString`, `valueOf`, `__proto__`, …)
+    // would read a function from the prototype instead of a row of counts.
+    && !(name in Object.prototype)
 }
 
 /**
@@ -119,7 +121,10 @@ export function parsePricing(raw: unknown): Pricing | null {
   }
 
   const fallback = readRates(file.fallback) ?? undefined
-  const currency = file.currency === 'cny' ? 'cny' : 'usd'
+  // A hand-written file may celebrate its unit (`CNY`, `Cny `): read those as
+  // what they mean. Anything else still reads as dollars, as it always has.
+  const rawCurrency = typeof file.currency === 'string' ? file.currency.trim().toLowerCase() : ''
+  const currency = rawCurrency === 'cny' ? 'cny' : 'usd'
 
   return { multiplier, models, fallback, currency }
 }
@@ -143,12 +148,18 @@ export function ratesFor(pricing: Pricing, model: string): Rates | null {
   }
 
   let best: string | undefined
+  let bestPart = ''
 
   for (const name of Object.keys(pricing.models)) {
     const part = name.toLowerCase()
 
-    if (id.includes(part) && (best === undefined || part.length > best.length)) {
+    if (id.includes(part) && (
+      best === undefined
+      || part.length > bestPart.length
+      || (part.length === bestPart.length && part.localeCompare(bestPart) < 0)
+    )) {
       best = name
+      bestPart = part
     }
   }
 
@@ -171,7 +182,7 @@ export function costOf(rates: Rates, usage: UsageCounts, multiplier: number): nu
 
 /** The factor that turns a figure in `from` into `display` at the exchange rate. */
 export function factorBetween(from: 'usd' | 'cny', display: 'usd' | 'cny', exchangeRate: number): number {
-  if (from === display) {
+  if (from === display || !Number.isFinite(exchangeRate) || exchangeRate <= 0) {
     return 1
   }
 
@@ -266,15 +277,31 @@ export function withRates(
     ? file?.fallback
     : overlay(file?.fallback ?? null, scaleFields(stored.fallback, typed))
   const models: Record<string, Rates> = { ...(file?.models ?? {}) }
+  // Broader keys first, so a row like `sonnet` is in force before an exact row
+  // that typed only some fields is laid over it. Otherwise the result depends
+  // on the order the person typed the two rows in.
+  const typedRows = Object.entries(stored.models ?? {})
+    .filter(([model]) => isModelKey(model))
+    .sort(([left], [right]) => left.length - right.length
+      || left.toLowerCase().localeCompare(right.toLowerCase()))
 
-  for (const [model, fields] of Object.entries(stored.models ?? {})) {
-    if (isModelKey(model)) {
-      // A field that was never typed keeps whatever would have been in force
-      // for this key without it: the file's row, another row the key is part
-      // of, or the fallback.
-      const without: Pricing = { multiplier: 1, models, fallback }
-      models[model] = overlay(ratesFor(without, model), scaleFields(fields, typed))
+  for (const [model, fields] of typedRows) {
+    // A field that was never typed keeps whatever would have been in force
+    // for this key without it: the file's row, another row the key is part
+    // of, or the fallback.
+    const without: Pricing = { multiplier: 1, models, fallback }
+    const base = ratesFor(without, model)
+    // A file row (or an earlier menu row) may differ only by case. Keep one
+    // key per id, or the case-insensitive lookup would keep returning the old
+    // row and the typed one would never be consulted.
+    const clash = Object.keys(models)
+      .find(name => name !== model && name.toLowerCase() === model.toLowerCase())
+
+    if (clash !== undefined) {
+      delete models[clash]
     }
+
+    models[model] = overlay(base, scaleFields(fields, typed))
   }
 
   if (fallback === undefined && Object.keys(models).length === 0) {
@@ -335,4 +362,42 @@ export function retyped(
   }
 
   return next
+}
+
+/**
+ * A record with one rate typed over it. The model's other fields keep what the
+ * record already gave, and the record is moved into the unit the typed value is
+ * in first, so every row in it stays in the unit it names.
+ */
+export function withTypedRate(
+  stored: StoredPricing | null,
+  model: string,
+  name: keyof Rates,
+  value: number,
+  currency: 'usd' | 'cny',
+  exchangeRate: number,
+): StoredPricing {
+  const entry = retyped(stored ?? {}, currency, exchangeRate)
+
+  if (!isModelKey(model)) {
+    return entry
+  }
+
+  const models = { ...(entry.models ?? {}) }
+  const clash = Object.keys(models)
+    .find(key => key !== model && key.toLowerCase() === model.toLowerCase())
+  const prev = (Object.prototype.hasOwnProperty.call(models, model) ? models[model] : undefined)
+    ?? (clash !== undefined ? models[clash] : undefined)
+    ?? {}
+
+  if (clash !== undefined) {
+    delete models[clash]
+  }
+
+  models[model] = { ...prev, [name]: value }
+
+  return {
+    ...entry,
+    models,
+  }
 }

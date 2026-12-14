@@ -6,20 +6,13 @@ import type { Owner } from './keys'
 import { legacyTable, readTable } from './usage'
 
 // ---- what outlives a session ---------------------------------------------
-// `$.state` belongs to the session, so a resumed or restarted session starts
-// empty. The accumulator is mirrored into `$.store` under the conversation's
-// working directory and the text of its first user message: a restart resumes
-// under a new session id with a copied transcript, so the id changes while
-// those do not. The directory keeps two projects' identical openers apart.
+// A copied transcript may have a different session id. Prefer the UUID of
+// its opening user message, falling back to the session id when the engine
+// omits UUIDs. Both are digested. A separate key for each identity also
+// keeps two new chats from racing to claim the same free numbered slot.
 //
-// The key is only a 32-bit hash of those two, and two conversations with the
-// same opener share it outright, so the entry itself carries its owner: a
-// slot whose owner names another conversation is skipped in favour of the
-// next one (`reading:<hash>:2`, `:3`, …), and /clear removes only its own.
-// A chat that has not answered yet is new whatever its opener, so it takes an
-// empty slot and adopts nothing: otherwise every "hi" would inherit the last
-// "hi"'s counts. The owner's opener is a digest, not the text: the store
-// keeps only a hash of what a person typed as their first message.
+// The directory and opener still locate older entries for migration. Only
+// one unambiguous legacy entry may be adopted by an answered conversation.
 //
 // Everything here belongs to one conversation per module load: a process that
 // ran two conversations at once would have them share a slot.
@@ -31,14 +24,17 @@ let storeOwner: Owner | null = null
 // back nor claims a slot for a conversation that is gone.
 let epoch = 0
 
+// True while a /clear is draining and deleting. A write starting in that
+// window belongs to the conversation being removed, so it is dropped.
+let ending = false
+
 // Writes queue behind one another. Two responses (or a subagent's turn and a
 // main-loop step) can settle before the first write lands; without a queue
 // the older snapshot could arrive last and replace the newer total.
 let persistQueue: Promise<void> = Promise.resolve()
 
-// How many same-hash slots to try before doing without persistence: more
-// colliding conversations than this is already far past a realistic accident.
-const MAX_SLOTS = 32
+// Older versions used the bare hash and numbered slots 2 through 32.
+const LEGACY_SLOTS = 32
 
 // A conversation's entry is kept while it may still be resumed; one untouched
 // for a month is dropped, so abandoned chats do not pile up forever.
@@ -73,12 +69,57 @@ export function generation(): number {
 }
 
 /**
- * The slot this conversation's counts live under, or null while the
- * transcript cannot name it yet. A conversation that has already answered is
- * recognised by its directory and opener; a chat that holds nothing but its
- * opener takes an empty slot. `claim` is false for a lookup that must not
- * write — a /clear finding the entry to delete.
+ * Old numbered slots may have gaps after a clear or expiry. A migrated
+ * slot stays in place with its identity stamped on it. Scan the entire
+ * bucket before adopting an unmarked entry, even for a read-only /clear.
  */
+async function previousSlot(
+  $: EngineInterface,
+  base: string,
+  owner: Owner & { identity: string },
+  text: string,
+  at: number,
+): Promise<{ key: string; saved: object } | null> {
+  const keys = new Set(await $.store.keys())
+  let legacy: { key: string; saved: object } | null = null
+  let ambiguous = false
+
+  for (let slot = 1; slot <= LEGACY_SLOTS; slot += 1) {
+    const key = slot === 1 ? base : `${base}:${slot}`
+
+    if (!keys.has(key)) {
+      continue
+    }
+
+    const saved = await $.store.get(key)
+
+    if (epoch !== at) {
+      return null
+    }
+
+    if (saved === null || typeof saved !== 'object') {
+      continue
+    }
+
+    const stamped = readOwner(saved)
+
+    if (stamped !== null && !sameOwner(stamped, owner.cwd, text, owner.opener)) {
+      continue
+    }
+
+    if (stamped?.identity === owner.identity) {
+      return { key, saved }
+    }
+
+    if (!('identity' in saved)) {
+      ambiguous ||= legacy !== null
+      legacy = { key, saved }
+    }
+  }
+
+  return ambiguous ? null : legacy
+}
+
 async function findSlot($: EngineInterface, claim: boolean): Promise<Slot | null> {
   const at = epoch
 
@@ -91,60 +132,74 @@ async function findSlot($: EngineInterface, claim: boolean): Promise<Slot | null
     }
 
     const cwd = await $.session.cwd()
-    const digest = ownerDigest(opening.text)
-    const owner: Owner = { cwd, opener: digest }
-    const base = `reading:${hashText(`${cwd}\n${opening.text}`)}`
-    // A restart, a respawn and a resume copy the transcript, so an answer in
-    // it means the conversation is already under way.
-    const continued = messages.some(message => message.role === 'assistant')
+    const uuid = opening.uuid?.trim()
+    const id = uuid || (await $.session.id()).trim()
 
-    for (let slot = 0; slot < MAX_SLOTS; slot += 1) {
-      const key = slot === 0 ? base : `${base}:${slot + 1}`
-      const saved = await $.store.get(key)
+    if (!id || epoch !== at) {
+      return null
+    }
+
+    const identity = `${uuid ? 'm' : 's'}:${ownerDigest(id)}`
+    const owner = { cwd, opener: ownerDigest(opening.text), identity }
+    const base = `reading:${hashText(`${cwd}\n${opening.text}`)}`
+    const key = `${base}:${identity}`
+    const saved = await $.store.get(key)
+
+    if (epoch !== at) {
+      return null
+    }
+
+    if (saved !== null) {
+      const stamped = readOwner(saved)
+
+      if (stamped === null || stamped.identity !== identity
+        || !sameOwner(stamped, cwd, opening.text, owner.opener)) {
+        return null
+      }
+
+      return claimSlot($, key, owner, saved, claim, at)
+    }
+
+    if (messages.some(message => message.role === 'assistant')) {
+      const previous = await previousSlot($, base, owner, opening.text, at)
+
+      if (previous !== null) {
+        return claimSlot($, previous.key, owner, previous.saved, claim, at)
+      }
+    }
+
+    return claim && epoch === at ? claimSlot($, key, owner, null, true, at) : null
+  } catch {
+    return null
+  }
+}
+
+// Reserve a new slot before the first answer, or stamp a legacy entry
+// without dropping its counts. A failed stamp still permits a read.
+async function claimSlot(
+  $: EngineInterface,
+  key: string,
+  owner: Owner,
+  saved: unknown,
+  claim: boolean,
+  at: number,
+): Promise<Slot | null> {
+  if (claim) {
+    try {
+      const savedAt = await $.clock.now()
 
       if (epoch !== at) {
         return null
       }
 
-      if (continued) {
-        const stamped = readOwner(saved)
-
-        if (stamped !== null && !sameOwner(stamped, cwd, opening.text, digest)) {
-          continue
-        }
-      } else if (saved !== null) {
-        // Not an empty slot: a chat that has not answered yet takes none of
-        // what an earlier one (or an unowned entry) left under this hash.
-        continue
-      }
-
-      if (claim) {
-        // Claim the slot at once: a parallel conversation with the same
-        // opener must see the owner before this one has priced its first
-        // response, or both would pick the same empty slot and overwrite
-        // each other. An entry from before owners were kept has none: the
-        // first conversation to ask adopts it (its counts are kept), and the
-        // stamp names it now.
-        try {
-          const record = saved !== null && typeof saved === 'object' ? saved : {}
-
-          await $.store.set(key, { ...record, ...owner, savedAt: await $.clock.now() })
-        } catch {
-          // A refused stamp still leaves the key usable for this load.
-        }
-
-        if (epoch !== at) {
-          return null
-        }
-      }
-
-      return { key, owner, taken: saved !== null }
+      const record = saved !== null && typeof saved === 'object' ? saved : {}
+      await $.store.set(key, { ...record, ...owner, savedAt })
+    } catch {
+      // Retry on the next write.
     }
-
-    return null
-  } catch {
-    return null
   }
+
+  return epoch === at ? { key, owner, taken: saved !== null } : null
 }
 
 async function accumulatorKey($: EngineInterface): Promise<string | null> {
@@ -152,9 +207,10 @@ async function accumulatorKey($: EngineInterface): Promise<string | null> {
     return storeKey
   }
 
+  const at = epoch
   const found = await findSlot($, true)
 
-  if (found === null) {
+  if (found === null || epoch !== at) {
     return null
   }
 
@@ -171,10 +227,10 @@ function readLegacyTokens(raw: unknown): Tokens | null {
   }
 
   const token = raw as { input?: unknown; cached?: unknown; output?: unknown }
+  const isCount = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0
 
-  if (typeof token.input !== 'number'
-    || typeof token.cached !== 'number'
-    || typeof token.output !== 'number') {
+  if (!isCount(token.input) || !isCount(token.cached) || !isCount(token.output)) {
     return null
   }
 
@@ -182,22 +238,33 @@ function readLegacyTokens(raw: unknown): Tokens | null {
 }
 
 /**
- * The counts stored for this conversation, or null when nothing is stored
- * (or the transcript cannot name the conversation yet). Rejects when the
- * store cannot be read, so the caller can ask again rather than take an
- * unread total for an empty one.
+ * The counts stored for this conversation: null when the conversation is
+ * named but nothing is stored, and undefined when it cannot be named yet (or
+ * the conversation changed underneath). Rejects when the store cannot be
+ * read, so the caller can ask again rather than take an unread total for an
+ * empty one.
  */
-export async function storedEntry($: EngineInterface): Promise<Entry | null> {
+export async function storedEntry($: EngineInterface): Promise<Entry | null | undefined> {
   const at = epoch
   const key = await accumulatorKey($)
 
-  if (key === null || epoch !== at) {
-    return null
+  if (key === null) {
+    // The transcript does not name the conversation yet. This is not an empty
+    // entry: a later call may find the entry and must still read it back.
+    return undefined
+  }
+
+  if (epoch !== at) {
+    return undefined
   }
 
   const saved: unknown = await $.store.get(key)
 
-  if (epoch !== at || saved === null || typeof saved !== 'object') {
+  if (epoch !== at) {
+    return undefined
+  }
+
+  if (saved === null || typeof saved !== 'object') {
     return null
   }
 
@@ -221,13 +288,22 @@ export async function storedEntry($: EngineInterface): Promise<Entry | null> {
  * has answered. A write that belonged to a conversation that has since ended
  * is dropped, and a failure never breaks the queue.
  */
-export function persistEntry($: EngineInterface, snapshot: () => Promise<Entry>): Promise<void> {
+export function persistEntry(
+  $: EngineInterface,
+  snapshot: () => Promise<Entry | null>,
+): Promise<void> {
+  if (ending) {
+    // The conversation is being cleared; its counts must not come back.
+    return Promise.resolve()
+  }
+
   const at = epoch
   const next = persistQueue.then(async () => {
     try {
       const entry = await snapshot()
 
-      if (epoch !== at) {
+      // A snapshot that could not be taken leaves the stored total alone.
+      if (entry === null || epoch !== at) {
         return
       }
 
@@ -261,40 +337,73 @@ export function persistEntry($: EngineInterface, snapshot: () => Promise<Entry>)
 }
 
 /**
- * A /clear starts over for good: the stored entry goes with it. A resume keeps
- * the store, and the session that takes over reads it back. Either way the
- * next conversation names its own entry.
+ * The entry this conversation's counts live under, without claiming a slot.
+ * A /clear must ask for it before the engine empties the transcript: after
+ * that, the conversation can no longer be named.
  */
-export async function endConversation($: EngineInterface, reason: 'clear' | 'resume'): Promise<void> {
-  // Everything still in flight for the conversation that ends stops here.
-  epoch += 1
-
-  if (reason === 'clear') {
-    // A write already on its way to the store lands before the delete below,
-    // so the delete is the last word and the entry cannot come back.
-    await persistQueue
-
-    // Only an entry that names this conversation goes: a slot it claimed, or
-    // — when the conversation was never priced in this load — the one its
-    // owner is stamped on. An empty slot is left alone, so /clear cannot
-    // claim one for a chat that is on its way out.
-    let key = storeKey
-
-    if (key === null) {
-      const found = await findSlot($, false)
-
-      key = found !== null && found.taken ? found.key : null
-    }
-
-    if (key !== null) {
-      try {
-        await $.store.delete(key)
-      } catch {
-        // Nothing stored, or a store that refuses: the row still clears.
-      }
-    }
+export async function storedKey($: EngineInterface): Promise<string | null> {
+  if (storeKey !== null) {
+    return storeKey
   }
 
+  const found = await findSlot($, false)
+
+  return found !== null && found.taken ? found.key : null
+}
+
+/**
+ * A /clear starts over for good: the stored entry goes with it. A resume keeps
+ * the store, and the session that takes over reads it back. Either way the
+ * next conversation names its own entry. `key` is the entry resolved before
+ * the transcript was emptied; null means there is none to delete.
+ */
+export async function endConversation(
+  $: EngineInterface,
+  reason: 'clear' | 'resume',
+  key: string | null = null,
+): Promise<void> {
+  if (reason === 'clear') {
+    // Stop new writes, let every write already queued land, then move the
+    // conversation on and delete. The epoch bump comes after the drain: a
+    // write enqueued during it captured the old epoch and is dropped by its
+    // own check, while a write started after the bump is stopped by `ending`
+    // until the delete has landed.
+    ending = true
+
+    try {
+      await persistQueue
+      epoch += 1
+
+      // Delete both the pre-clear key and any slot an in-flight write claimed
+      // before the drain settled, so a new chat's late write cannot survive.
+      const targets = new Set<string>()
+
+      if (key !== null) {
+        targets.add(key)
+      }
+
+      if (storeKey !== null) {
+        targets.add(storeKey)
+      }
+
+      for (const target of targets) {
+        try {
+          await $.store.delete(target)
+        } catch {
+          // Nothing stored, or a store that refuses: the row still clears.
+        }
+      }
+    } finally {
+      ending = false
+      storeKey = null
+      storeOwner = null
+    }
+
+    return
+  }
+
+  // A resume keeps the store; the next conversation names its own entry.
+  epoch += 1
   storeKey = null
   storeOwner = null
 }
@@ -308,9 +417,10 @@ export async function pruneEntries($: EngineInterface): Promise<void> {
       return
     }
 
+    const keys = await $.store.keys()
     lastPruneAt = now
 
-    for (const key of await $.store.keys()) {
+    for (const key of keys) {
       if (!key.startsWith('reading:')) {
         continue
       }
@@ -332,7 +442,7 @@ export async function pruneEntries($: EngineInterface): Promise<void> {
           ? (latest as Record<string, unknown>).savedAt
           : undefined
 
-        if (typeof latestAt !== 'number' || now - latestAt > ENTRY_TTL_MS) {
+        if (latest !== null && (typeof latestAt !== 'number' || now - latestAt > ENTRY_TTL_MS)) {
           await $.store.delete(key)
         }
 

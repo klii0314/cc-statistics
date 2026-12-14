@@ -23,13 +23,6 @@ export type Settings = {
   exchangeRate: number | null
 }
 
-const NONE: Settings = Object.freeze({
-  fields: null,
-  rates: null,
-  currency: null,
-  exchangeRate: null,
-})
-
 function isCurrency(raw: unknown): raw is 'usd' | 'cny' {
   return raw === 'usd' || raw === 'cny'
 }
@@ -112,7 +105,10 @@ export function sameRates(a: StoredPricing | null, b: StoredPricing | null): boo
   const names = new Set([...Object.keys(left), ...Object.keys(right)])
 
   for (const name of names) {
-    if (!sameRateFields(left[name], right[name])) {
+    const aRow = Object.prototype.hasOwnProperty.call(left, name) ? left[name] : undefined
+    const bRow = Object.prototype.hasOwnProperty.call(right, name) ? right[name] : undefined
+
+    if (!sameRateFields(aRow, bRow)) {
       return false
     }
   }
@@ -131,7 +127,7 @@ function readRecord(raw: Record<string, unknown>): Settings {
 
 type Loaded = { settings: Settings; legacy: boolean }
 
-async function readSettings($: EngineInterface): Promise<Loaded> {
+async function readSettings($: EngineInterface): Promise<Loaded | null> {
   try {
     const raw = await $.store.get(SETTINGS_KEY)
 
@@ -153,7 +149,9 @@ async function readSettings($: EngineInterface): Promise<Loaded> {
       legacy: true,
     }
   } catch {
-    return { settings: NONE, legacy: false }
+    // A store that cannot be read is not a store with everything unset: the
+    // caller keeps the values it already has and asks again later.
+    return null
   }
 }
 
@@ -180,6 +178,20 @@ async function dropLegacy($: EngineInterface): Promise<void> {
 // Writes queue behind one another: each reads the record when its turn comes,
 // so a change to one setting never lands on top of a stale copy of another.
 let writeQueue: Promise<void> = Promise.resolve()
+// Counts local settings writes so a background sync tick that started before
+// (or during) a menu edit does not overwrite the row with a stale snapshot.
+let writeRevision = 0
+let pendingWrites = 0
+
+/** Monotonic count of local settings writes started in this load. */
+export function settingsRevision(): number {
+  return writeRevision
+}
+
+/** True while a local settings write is still queued or running. */
+export function hasPendingSettingsWrite(): boolean {
+  return pendingWrites > 0
+}
 
 /**
  * Changes the shared settings and returns once the store has answered. A
@@ -187,16 +199,35 @@ let writeQueue: Promise<void> = Promise.resolve()
  */
 function updateSettings(
   $: EngineInterface,
-  change: (current: Settings) => Settings,
+  change: (current: Settings, fromRecord: boolean) => Settings,
+  track = true,
 ): Promise<void> {
+  if (track) {
+    writeRevision += 1
+    pendingWrites += 1
+  }
+
   const next = writeQueue.then(async () => {
     try {
-      const { settings } = await readSettings($)
+      const loaded = await readSettings($)
 
-      await $.store.set(SETTINGS_KEY, { version: SETTINGS_VERSION, ...change(settings) })
+      // A store that cannot be read cannot be merged into: leave it alone and
+      // let a later write try again.
+      if (loaded === null) {
+        return
+      }
+
+      await $.store.set(SETTINGS_KEY, {
+        version: SETTINGS_VERSION,
+        ...change(loaded.settings, !loaded.legacy),
+      })
       await dropLegacy($)
     } catch {
       // A refused write leaves the other sessions as they were.
+    } finally {
+      if (track) {
+        pendingWrites -= 1
+      }
     }
   })
 
@@ -205,30 +236,77 @@ function updateSettings(
   return next
 }
 
+/** Resolves once every settings write queued so far has had its turn. */
+export function settleSettings(): Promise<void> {
+  return writeQueue
+}
+
 /**
  * What the sessions share right now. The first read of an older install folds
  * its four keys into the one record, so every later read is a single get.
  */
-export async function loadSettings($: EngineInterface): Promise<Settings> {
-  const { settings, legacy } = await readSettings($)
+export async function loadSettings($: EngineInterface): Promise<Settings | null> {
+  const loaded = await readSettings($)
 
-  if (legacy && hasAny(settings)) {
-    void updateSettings($, () => settings)
+  if (loaded === null) {
+    return null
   }
 
-  return settings
+  if (loaded.legacy && hasAny(loaded.settings)) {
+    // Merge field by field into whatever the record holds now: another
+    // session may have migrated or changed a setting between the read above
+    // and this write.
+    const legacy = loaded.settings
+
+    void updateSettings($, (current, fromRecord) => ({
+      fields: current.fields ?? legacy.fields,
+      // A record that exists with null rates says those rates were cleared; a
+      // legacy key must not fill them back in.
+      rates: current.rates ?? (fromRecord ? null : legacy.rates),
+      currency: current.currency ?? legacy.currency,
+      exchangeRate: current.exchangeRate ?? legacy.exchangeRate,
+    }), false)
+  }
+
+  return loaded.settings
 }
 
 export function saveFields($: EngineInterface, fields: Fields): Promise<void> {
   return updateSettings($, current => ({ ...current, fields }))
 }
 
-export async function savedRates($: EngineInterface): Promise<StoredPricing | null> {
-  return (await loadSettings($)).rates
+/** Undefined when the store could not be read, so the caller can wait. */
+export async function savedRates($: EngineInterface): Promise<StoredPricing | null | undefined> {
+  const settings = await loadSettings($)
+
+  return settings === null ? undefined : settings.rates
 }
 
 export function saveRates($: EngineInterface, rates: StoredPricing): Promise<void> {
   return updateSettings($, current => ({ ...current, rates }))
+}
+
+/**
+ * Changes the rates against the record as it is when the write's turn comes,
+ * so a rate another session typed for a different model is not lost. The
+ * callback also learns whether the rates came from a saved record (a null then
+ * means "cleared") and the fx the shared record is using now.
+ */
+export function mergeRates(
+  $: EngineInterface,
+  change: (
+    current: StoredPricing | null,
+    fromRecord: boolean,
+    exchangeRate: number | null,
+  ) => StoredPricing | null,
+): Promise<StoredPricing | null> {
+  let merged: StoredPricing | null = null
+
+  return updateSettings($, (current, fromRecord) => {
+    merged = change(current.rates, fromRecord, current.exchangeRate)
+
+    return { ...current, rates: merged }
+  }).then(() => merged)
 }
 
 export function clearRates($: EngineInterface): Promise<void> {

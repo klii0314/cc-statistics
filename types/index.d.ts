@@ -80,7 +80,11 @@ export type Reading = {
   }
 }
 
-/** US dollars per million tokens, the four a response is billed at. */
+/**
+ * The four rates a response is billed at, per million tokens, in the currency
+ * of the record that holds them: a `pricing.json` row uses the file's
+ * `currency`, and a rate typed in the menu uses the unit it was typed in.
+ */
 export type Rates = {
   input: number
   output: number

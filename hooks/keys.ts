@@ -1,19 +1,21 @@
 /**
- * A conversation's identity in the store. `opener` is a digest (older entries
- * hold the text itself, which `sameOwner` still accepts once).
+ * The opening text and message UUID (or session ID) are stored as digests.
+ * Older entries lack identity and may still have the raw opening text.
  */
-export type Owner = { cwd: string; opener: string }
+export type Owner = { cwd: string; opener: string; identity?: string }
 
 export function readOwner(raw: unknown): Owner | null {
   if (raw === null || typeof raw !== 'object') {
     return null
   }
 
-  const record = raw as { cwd?: unknown; opener?: unknown }
+  const { cwd, opener, identity } = raw as Partial<Owner>
 
-  return typeof record.cwd === 'string' && typeof record.opener === 'string'
-    ? { cwd: record.cwd, opener: record.opener }
-    : null
+  if (typeof cwd !== 'string' || typeof opener !== 'string') {
+    return null
+  }
+
+  return typeof identity === 'string' ? { cwd, opener, identity } : { cwd, opener }
 }
 
 /** FNV-1a over UTF-16 code units: a short, stable slot key. */

@@ -100,6 +100,14 @@ test('an older save\'s totals fold into the saved model\'s row', () => {
   expect(totals).toEqual({ input: 1_150, cached: 1_000, output: 200 })
 })
 
+test('an older save with a model id no row can hold folds into unknown', () => {
+  const table = legacyTable({ input: 10, cached: 4, output: 2 }, '__proto__')
+
+  expect(Object.keys(table)).toEqual(['unknown'])
+  expect(table.unknown?.input_tokens).toBe(6)
+  expect(table.unknown?.output_tokens).toBe(2)
+})
+
 test('the live estimate weights CJK near a token a character', () => {
   expect(estimateTokens('abcd')).toBe(1)
   expect(estimateTokens('你好世界')).toBe(4)
@@ -122,6 +130,33 @@ test('a prototype key is not a model row', () => {
   const table = readTable(raw)
 
   expect(table !== null && Object.keys(table)).toEqual(['good'])
+})
+
+test('a live response missing a cache count adds only what it has', () => {
+  // A relay may map OpenAI usage and omit a field this plugin knows.
+  const partial = {
+    model: 'm',
+    input_tokens: 100,
+    output_tokens: 50,
+    cache_read_input_tokens: 0,
+  } as unknown as Parameters<typeof addUsage>[1]
+
+  const table = addUsage({}, partial)
+
+  expect(table.m).toEqual({
+    input_tokens: 100,
+    output_tokens: 50,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+  })
+})
+
+test('a response on an inherited Object name is not counted', () => {
+  // `valueOf` would read a function off the prototype as the previous counts.
+  const table = addUsage({}, { model: 'valueOf', ...COUNTS })
+
+  expect(table).toEqual({})
+  expect(totalsOf(table)).toEqual({ input: 0, cached: 0, output: 0 })
 })
 
 test('a response on a prototype key is not counted', () => {

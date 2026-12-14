@@ -2,6 +2,8 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { HttpResponse, On, SessionUsage } from 'claude-code'
 
+import { preferred } from '../hooks/update'
+import type { ListedPlugin } from '../hooks/update'
 import { BAND, macrotask } from './fixtures'
 
 const ID = 'cc-statistics@cc-statistics'
@@ -27,6 +29,8 @@ type WorldOptions = {
   list: (call: number) => Promise<string> | string
   /** Runs when the band's button asks the CLI for the update. */
   updated?: () => void
+  /** Holds the update process until the test releases it. */
+  updateGate?: () => Promise<void>
 }
 
 // The world beneath the update check: a held clock, a CLI that answers
@@ -66,6 +70,7 @@ function world(on: On, options: WorldOptions) {
       return answered(0, await options.list(calls))
     }
 
+    await options.updateGate?.()
     options.updated?.()
 
     return answered(0, 'Updated cc-statistics to 0.12.0')
@@ -111,10 +116,39 @@ async function drawn($: Engine) {
 // throttle never carries over from the test before it.
 const DAY = 24 * 60 * 60_000
 
+test('the check prefers the install the band runs from', () => {
+  const rows: ListedPlugin[] = [
+    {
+      id: 'p@m',
+      version: '1.0.0',
+      onDisk: null,
+      scope: 'user',
+      installPath: 'C:\\Users\\me\\.claude\\plugins\\cache\\m\\p\\1.0.0',
+    },
+    {
+      id: 'p@m',
+      version: '2.0.0',
+      onDisk: null,
+      scope: 'project',
+      installPath: 'C:\\proj\\.claude\\plugins\\cache\\m\\p\\2.0.0',
+    },
+  ]
+
+  expect(preferred(rows, 'C:\\proj\\.claude\\plugins\\cache\\m\\p\\2.0.0')?.scope).toBe('project')
+  expect(preferred(rows, 'C:\\Users\\me\\.claude\\plugins\\cache\\m\\p\\1.0.0')?.scope).toBe('user')
+  // The two sides may use different separators (or case on Windows).
+  expect(preferred(rows, 'C:/proj/.claude/plugins/cache/m/p/2.0.0')?.scope).toBe('project')
+  // With no path to match, the first row with a version is the fallback.
+  expect(preferred(rows, '/other')?.scope).toBe('user')
+  expect(preferred([
+    { id: 'p@m', version: null, onDisk: null, scope: null, installPath: null },
+  ], 'C:\\x')).toBeNull()
+})
+
 test('a newer version in the folder offers the button, which updates by id', async ($, on) => {
   let installed = '0.11.0'
   const { clock, runs, toasts } = world(on, {
-    list: () => JSON.stringify([{ id: ID, version: installed, folderVersion: '0.12.0' }]),
+    list: () => JSON.stringify([{ id: ID, version: installed, folderVersion: '0.12.0', scope: 'user' }]),
     updated: () => {
       installed = '0.12.0'
     },
@@ -131,11 +165,36 @@ test('a newer version in the folder offers the button, which updates by id', asy
   await settle(clock)
   await ui.redraw()
 
-  // The id names the marketplace the check found the plugin under.
-  expect(runs.map(argv => argv.join(' '))).toContain(`claude plugin update ${ID}`)
+  // The id names the marketplace the check found the plugin under, and the
+  // scope keeps it off another installation of the same id.
+  expect(runs.map(argv => argv.join(' '))).toContain(`claude plugin update --scope user ${ID}`)
   expect(JSON.stringify(toasts)).toContain('run /reload-plugins')
   // The check behind the button now sees the folder and the installed copy level.
   expect(await ui.find({ type: 'Button', key: 'update' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a second press while an update runs is ignored', async ($, on) => {
+  let release: () => void = () => undefined
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  const { clock, runs } = world(on, {
+    list: () => JSON.stringify([{ id: ID, version: '0.11.0', folderVersion: '0.12.0', scope: 'user' }]),
+    updateGate: () => gate,
+  })
+
+  await clock.advance(160 * DAY)
+  await start($, clock)
+
+  const { ui } = await drawn($)
+
+  await ui.press({ key: 'update' })
+  await ui.press({ key: 'update' })
+  release()
+  await settle(clock)
+
+  expect(runs.filter(argv => argv[2] === 'update').length).toBe(1)
   await ui.unmount()
 })
 
@@ -155,18 +214,20 @@ test('a marketplace install reads the repository\'s manifest at its tip', async 
   await ui.unmount()
 })
 
-test('a check that never answers keeps the last answer and leaves the next one free', async ($, on) => {
+test('a timed-out check cannot redirect the next update to a different scope', async ($, on) => {
   let release: () => void = () => undefined
   const gate = new Promise<void>(resolve => {
     release = resolve
   })
-  const { clock } = world(on, {
+  const { clock, runs } = world(on, {
     list: async (call) => {
       if (call === 1) {
         await gate
       }
 
-      return JSON.stringify([{ id: ID, version: '0.11.0', folderVersion: '0.12.0' }])
+      const scope = call === 1 ? 'project' : 'user'
+
+      return JSON.stringify([{ id: ID, version: '0.11.0', folderVersion: '0.12.0', scope }])
     },
   })
 
@@ -190,8 +251,14 @@ test('a check that never answers keeps the last answer and leaves the next one f
   const second = await drawn($)
 
   expect(second.label).toBe('update 0.12.0')
-  await second.ui.unmount()
   release()
+  await settle(clock)
+  await second.ui.press({ key: 'update' })
+  await settle(clock)
+  expect(runs.filter(argv => argv[2] === 'update')).toEqual([
+    ['claude', 'plugin', 'update', '--scope', 'user', ID],
+  ])
+  await second.ui.unmount()
 })
 
 test('a version that cannot be read is not an update', async ($, on) => {
@@ -208,4 +275,45 @@ test('a version that cannot be read is not an update', async ($, on) => {
   expect(label).toBeUndefined()
   expect(fetched).toEqual([])
   await ui.unmount()
+})
+
+test('a transient check failure keeps the previously offered update', async ($, on) => {
+  const clock = mock.clock(on)
+  let calls = 0
+
+  on('store.get', () => ({ value: null }))
+  on('store.set', () => ({ value: undefined }))
+  on('store.delete', () => ({ value: undefined }))
+  on('store.keys', () => ({ value: [] }))
+  on('session.cwd', () => ({ value: '/proj' }))
+  on('session.messages', () => ({ value: [{ role: 'user', text: 'hello', toolUses: [] }] }))
+  on('session.usage', () => ({ value: USAGE }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('process.run', () => {
+    calls += 1
+
+    return calls === 1
+      ? answered(0, JSON.stringify([{ id: ID, version: '0.11.0', folderVersion: '0.12.0', scope: 'user' }]))
+      : answered(1, '')
+  })
+
+  await clock.advance(200 * DAY)
+  await start($, clock)
+
+  const first = await drawn($)
+
+  expect(first.label).toBe('update 0.12.0')
+  await first.ui.unmount()
+
+  // Past the throttle, a failed CLI check must not erase the known update.
+  await clock.advance(16 * 60_000)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await settle(clock)
+
+  const second = await drawn($)
+
+  expect(second.label).toBe('update 0.12.0')
+  await second.ui.unmount()
 })

@@ -3,6 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On, SessionUsage } from 'claude-code'
 
 import { hashText, ownerDigest } from '../hooks/keys'
+import { EMPTY, READING_SHAPE, withRateDraft } from '../hooks/reading'
 import { BAND, macrotask } from './fixtures'
 
 // The ledger figures the mocks answer with; only `cost` is read by the plugin.
@@ -22,6 +23,8 @@ const MILLION = {
   cache_read_input_tokens: 0,
   cache_creation_input_tokens: 0,
 }
+
+const sessionKey = (base: string) => `${base}:s:${ownerDigest('session-one')}`
 
 function counts(model: string, input: number, output = 0) {
   return {
@@ -67,10 +70,13 @@ function memoryStore(on: On, entries: Record<string, unknown> = {}) {
 
 type WorldOptions = {
   opener?: string
+  uuid?: string
+  sessionId?: string
   entries?: Record<string, unknown>
   outputTokens?: number
   /** What the engine's ledger reports, in US dollars. */
   usd?: number
+  failLedger?: boolean
   /** Have the model's own stream throw instead of answering. */
   failStream?: boolean
   /** Milliseconds to wait before each step's first token, by step index. */
@@ -87,16 +93,28 @@ function world(on: On, options: WorldOptions = {}) {
   const toasts: unknown[] = []
 
   let opener = options.opener ?? 'hello'
+  let uuid = options.uuid
+  let sessionId = options.sessionId ?? 'session-one'
   let answered = false
   const output = options.outputTokens ?? 0
 
   on('session.cwd', () => ({ value: '/proj' }))
+  if (options.failLedger) {
+    on('ui.log', () => ({ value: undefined }))
+  }
+  on('session.id', () => ({ value: sessionId }))
   on('session.messages', () => ({
     value: answered
-      ? [{ role: 'user', text: opener, toolUses: [] }, { role: 'assistant', text: 'ok', toolUses: [] }]
-      : [{ role: 'user', text: opener, toolUses: [] }],
+      ? [{ role: 'user', text: opener, uuid, toolUses: [] }, { role: 'assistant', text: 'ok', toolUses: [] }]
+      : [{ role: 'user', text: opener, uuid, toolUses: [] }],
   }))
-  on('session.usage', () => ({ value: { ...USAGE, cost: { usd: options.usd ?? 0 } } }))
+  on('session.usage', () => {
+    if (options.failLedger) {
+      throw new Error('ledger unavailable')
+    }
+
+    return { value: { ...USAGE, cost: { usd: options.usd ?? 0 } } }
+  })
   on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('ui.toast', (_$, e) => {
     toasts.push(e)
@@ -138,6 +156,11 @@ function world(on: On, options: WorldOptions = {}) {
     toasts,
     setOpener: (text: string) => {
       opener = text
+    },
+    switchChat: (id: string, message: string | undefined, resumed: boolean) => {
+      sessionId = id
+      uuid = message
+      answered = resumed
     },
     // The conversation comes back with its transcript, as a restart's or a
     // resume's does: it has already answered.
@@ -214,6 +237,22 @@ test('the four keys an older build wrote become one record', async ($, on) => {
   expect(log.get('rates')).toBeUndefined()
   expect(log.get('currency')).toBeUndefined()
   expect(log.get('exchangeRate')).toBeUndefined()
+})
+
+test('a failed ledger read still counts and saves a completed response', async ($, on) => {
+  const { clock, log } = world(on, { entries: { rates: null }, failLedger: true })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  expect(await shown($, /1\.00M/)).toBe('1.00M')
+  expect(log.get(sessionKey(`reading:${hashText('/proj\nhello')}`))).toMatchObject({
+    usage: { 'claude-sonnet-5-5': MILLION },
+  })
+  expect(await shown($, /^\$/)).toBeUndefined()
 })
 
 test('a model switch prices each model at its own rates', async ($, on) => {
@@ -297,8 +336,147 @@ test('a new chat with the same opener starts at zero beside the old one', async 
   // Its own million, not the older chat's fifty.
   expect(await shown($, /1\.00M/)).toBe('1.00M')
   expect(await shown($, /\$3\.00/)).toBe('$3.00')
-  expect(log.sets).toContain(`${base}:2`)
+  expect(log.sets).toContain(sessionKey(base))
   expect(log.get(base)).toMatchObject({ usage: older.usage })
+})
+
+test('the first turn after clear reserves its own slot before the answer arrives', async ($, on) => {
+  const base = `reading:${hashText('/proj\nhello')}`
+  const { clock, log, setOpener } = world(on, { opener: 'old chat' })
+
+  await start($)
+  await clear($)
+  const older = { cwd: '/proj', opener: ownerDigest('hello'), usage: { opus: MILLION } }
+  log.put(base, older)
+  setOpener('hello')
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  expect(log.get(sessionKey(base))).toMatchObject({ opener: ownerDigest('hello') })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+  expect(log.get(base)).toEqual(older)
+  expect(log.get(sessionKey(base))).toMatchObject({ usage: { 'claude-sonnet-5-5': MILLION } })
+})
+
+test('identical transcripts resume by opening UUID even when session IDs change', async ($, on) => {
+  const { clock, log, switchChat } = world(on, { uuid: 'opening-A' })
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'hello', turnId: 'a' })
+  await step($, 'a', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+  const first = log.sets.find(key => key.startsWith('reading:'))!
+  const change = async (id: string, uuid: string, resumed: boolean) => {
+    await $.session.end({ reason: 'resume', sessionId: 'old', resume: { id } })
+    switchChat(id, uuid, resumed)
+    await $.turn.start({ text: 'hello', turnId: id })
+  }
+
+  await change('b', 'opening-B', false)
+  await step($, 'b', 0, 'claude-opus-5-5')
+  await step($, 'b', 1, 'claude-opus-5-5')
+  await clock.settle()
+  const second = log.sets.filter(key => key.startsWith('reading:')).pop()!
+  expect(second).not.toBe(first)
+  await change('b-copy', 'opening-B', true)
+  expect(await shown($, /2\.00M/)).toBe('2.00M')
+  expect(await shown($, /\$10\.00/)).toBe('$10.00')
+  await change('a-copy', 'opening-A', true)
+  expect(await shown($, /1\.00M/)).toBe('1.00M')
+  expect(await shown($, /\$3\.00/)).toBe('$3.00')
+  await change('b-again', 'opening-B', true)
+  await clear($)
+  expect(log.get(second)).toBeUndefined()
+  expect(log.get(first)).toMatchObject({ usage: { 'claude-sonnet-5-5': MILLION } })
+  expect(JSON.stringify([first, log.get(first)])).not.toContain('opening-A')
+})
+
+test('without message UUIDs distinct session IDs isolate identical openers', async ($, on) => {
+  const { clock, switchChat } = world(on)
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'hello', turnId: 'a' })
+  await step($, 'a', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+  await $.session.end({ reason: 'resume', sessionId: 'session-one', resume: { id: 'two' } })
+  switchChat('two', undefined, true)
+  await $.turn.start({ text: 'hello', turnId: 'b' })
+  expect(await shown($, /1\.00M/)).toBeUndefined()
+  await step($, 'b', 0, 'claude-opus-5-5')
+  await clock.settle()
+  await $.session.end({ reason: 'resume', sessionId: 'two', resume: { id: 'session-one' } })
+  switchChat('session-one', undefined, true)
+  await $.turn.start({ text: 'hello', turnId: 'a2' })
+  expect(await shown($, /\$3\.00/)).toBe('$3.00')
+})
+
+test('ambiguous old entries survive resume, new writes and clear untouched', async ($, on) => {
+  const base = `reading:${hashText('/proj\nhello')}`
+  const other = `${base}:3`
+  const old = { usage: { opus: MILLION }, cwd: '/proj', opener: ownerDigest('hello'), savedAt: 0 }
+  const next = { ...old, usage: { sonnet: MILLION } }
+  const { clock, log, restart } = world(on, { uuid: 'opening-A', entries: { [base]: old, [other]: next } })
+  await clear($)
+  restart()
+  // A clear before the new worker has claimed a key must not pick an old
+  // entry based on list order either.
+  await clear($)
+  expect(log.get(base)).toEqual(old)
+  expect(log.get(other)).toEqual(next)
+  restart()
+  await start($)
+  expect(await shown($, /1\.00M/)).toBeUndefined()
+  await $.turn.start({ text: 'hello', turnId: 'a' })
+  await step($, 'a', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+  expect(await shown($, /1\.00M/)).toBe('1.00M')
+  await clear($)
+  expect(log.get(base)).toEqual(old)
+  expect(log.get(other)).toEqual(next)
+})
+
+test('a migrated entry stays bound to its original opening message', async ($, on) => {
+  const base = `reading:${hashText('/proj\nhello')}`
+  const previous = { cwd: '/proj', opener: ownerDigest('hello'), usage: { opus: MILLION }, savedAt: 0 }
+  const { log, restart, switchChat } = world(on, { uuid: 'opening-A', entries: { [base]: previous } })
+  await clear($)
+  restart()
+  await start($)
+  expect(await shown($, /1\.00M/)).toBe('1.00M')
+  const migrated = log.get(base)
+  expect(migrated).toMatchObject({ identity: `m:${ownerDigest('opening-A')}` })
+
+  await $.session.end({ reason: 'resume', sessionId: 'old', resume: { id: 'b' } })
+  switchChat('b', 'opening-B', true)
+  await $.turn.start({ text: 'hello', turnId: 'b' })
+  expect(await shown($, /1\.00M/)).toBeUndefined()
+  await clear($)
+  expect(log.get(base)).toEqual(migrated)
+
+  switchChat('a-copy', 'opening-A', true)
+  await $.turn.start({ text: 'hello', turnId: 'a-copy' })
+  expect(await shown($, /1\.00M/)).toBe('1.00M')
+  await clear($)
+  expect(log.get(base)).toBeUndefined()
+})
+
+test('a resumed chat finds its saved counts after an earlier slot was deleted', async ($, on) => {
+  const base = `reading:${hashText('/proj\nhello')}`
+  const { log, restart } = world(on, {
+    entries: {
+      [`${base}:2`]: {
+        usage: { 'claude-sonnet-5-5': MILLION }, model: 'claude-sonnet-5-5',
+        cwd: '/proj', opener: ownerDigest('hello'), savedAt: 0,
+      },
+    },
+  })
+
+  await clear($)
+  restart()
+  await start($)
+  expect(await shown($, /1\.00M/)).toBe('1.00M')
+  expect(log.get(base)).toBeUndefined()
+  await clear($)
+  expect(log.get(`${base}:2`)).toBeUndefined()
 })
 
 test('a restored total is added once and priced at its own model\'s rates', async ($, on) => {
@@ -376,7 +554,7 @@ test('a same-hash entry owned by another conversation keeps its own slot', async
   // entry's million is not adopted.
   expect(await shown($, /\$3\.00/)).toBe('$3.00')
   expect(await shown($, /1\.00M/)).toBe('1.00M')
-  expect(log.sets).toContain(`${base}:2`)
+  expect(log.sets).toContain(sessionKey(base))
   // The neighbour is not adopted; the prune may only rewrite its opener to a
   // digest and stamp it, never its counts.
   expect(log.get(base)).toMatchObject({
@@ -386,7 +564,7 @@ test('a same-hash entry owned by another conversation keeps its own slot', async
 
   // /clear removes this conversation's slot, not the neighbour's.
   await clear($)
-  expect(log.deletes).toContain(`${base}:2`)
+  expect(log.deletes).toContain(sessionKey(base))
   expect(log.deletes).not.toContain(base)
 })
 
@@ -620,7 +798,17 @@ test('a multiplier alone still converts the ledger under ¥', async ($, on) => {
 
   await clear($)
   await start($)
+
+  // The session's cost is scaled from the first reading, before any response
+  // has finished: $0.50 * 2 * 7.2, not $0.50 * 7.2.
+  expect(await shown($, /¥7\.20/)).toBe('¥7.20')
+
   await $.turn.start({ text: 'go', turnId: 't1' })
+
+  // Starting a turn keeps the scaled figure instead of putting the raw ledger
+  // back until the stop chunk arrives.
+  expect(await shown($, /¥7\.20/)).toBe('¥7.20')
+
   await step($, 't1', 0, 'claude-sonnet-5-5')
   await clock.settle()
 
@@ -664,6 +852,63 @@ test('TTFT follows the latest request in a turn', async ($, on) => {
   // The second request's wait, not the first one's.
   expect(await shown($, /1\.50s/)).toBe('1.50s')
   expect(await shown($, /0\.50s/)).toBeUndefined()
+})
+
+test('a new step waits instead of showing the previous request', async ($, on) => {
+  const clock = mock.clock(on)
+  memoryStore(on)
+
+  on('session.cwd', () => ({ value: '/proj' }))
+  on('session.messages', () => ({ value: [{ role: 'user', text: 'hello', toolUses: [] }] }))
+  on('session.usage', () => ({ value: { ...USAGE, cost: { usd: 0.5 } } }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+
+  let release: () => void = () => undefined
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+
+  on('turn.step', async function* (_$, e) {
+    // The second request of the turn takes its time before the first token.
+    if (e.index > 0) {
+      await gate
+    }
+
+    yield { kind: 'text', index: 0, text: 'ok' }
+    yield { kind: 'stop', stopReason: 'end_turn', usage: counts(e.model, 100, 50) }
+
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  // The first request has measured readings, so nothing is waiting.
+  expect(await shown($, /^…$/)).toBeUndefined()
+
+  const second = (async () => {
+    for await (const chunk of $.turn.step({ turnId: 't1', index: 1, model: 'claude-sonnet-5-5', messageCount: 2 })) {
+      void chunk
+    }
+  })()
+
+  await clock.settle()
+
+  // The second request has started but has no token yet: the row waits rather
+  // than showing the first request's figures.
+  expect(await shown($, /^…$/)).toBe('…')
+
+  release()
+  await second
+  await clock.settle()
+
+  expect(await shown($, /^…$/)).toBeUndefined()
 })
 
 test('an entry from before savedAt is stamped so it can expire', async ($, on) => {
@@ -883,6 +1128,88 @@ test('each setting saved from the menu leaves the others as they were', async ($
   await ui.unmount()
 })
 
+test('a rate typed here keeps a rate another session just saved', async ($, on) => {
+  const { clock, log } = world(on, { entries: { rates: null } })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  // Another session saves a rate for a model this one has not seen.
+  log.put('settings', {
+    rates: { models: { 'claude-opus-5-5': { input: 5 } } },
+  })
+
+  const ui = await openMenu($)
+  await ui.input({ key: 'rate-input', text: '9' })
+  await clock.settle()
+
+  // The write merges against the record as it is now, not as this session
+  // last read it, so the other model's rate survives.
+  const rates = settingsOf(log).rates
+  expect(rates?.models?.['claude-opus-5-5']).toEqual({ input: 5 })
+  expect(rates?.models?.['claude-sonnet-5-5']).toEqual({ input: 9 })
+  await ui.unmount()
+})
+
+test('a rate typed after another session cleared the rates does not bring the old rows back', async ($, on) => {
+  const { clock, log } = world(on)
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  // Another session resets the rates after this row read them.
+  log.put('settings', { version: 1, fields: null, rates: null, currency: null, exchangeRate: null })
+
+  const ui = await openMenu($)
+  await ui.input({ key: 'rate-input', text: '9' })
+  await clock.settle()
+
+  // Only the model just typed is in the record: the rows this session still
+  // remembers were cleared on purpose.
+  expect(Object.keys(settingsOf(log).rates?.models ?? {})).toEqual(['claude-sonnet-5-5'])
+  await ui.unmount()
+})
+
+test('a rate typed while another session changed fx uses the shared fx', async ($, on) => {
+  const { clock, log } = world(on, {
+    entries: {
+      rates: { models: { opus: { input: 3 } }, currency: 'usd' },
+      currency: 'cny',
+      exchangeRate: 7.2,
+    },
+  })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  // Another session moves fx to 8 after this row read 7.2.
+  log.put('settings', {
+    version: 1,
+    fields: null,
+    rates: { models: { opus: { input: 3 } }, currency: 'usd' },
+    currency: 'cny',
+    exchangeRate: 8,
+  })
+
+  const ui = await openMenu($)
+  await ui.input({ key: 'rate-input', text: '24' })
+  await clock.settle()
+
+  // The shared $3 row is converted at the authoritative fx (8), not this
+  // row's stale 7.2.
+  expect(settingsOf(log).rates?.models?.opus).toEqual({ input: 24 })
+  await ui.unmount()
+})
+
 test('reset rates drops what the menu saved and the ledger prices again', async ($, on) => {
   const { clock, log } = world(on, { usd: 0.5 })
 
@@ -899,6 +1226,8 @@ test('reset rates drops what the menu saved and the ledger prices again', async 
   expect((await ui.find({ type: 'Text', text: /\$9\.00/ }))?.text).toBe('$9.00')
 
   await ui.press({ key: 'reset-rates' })
+  await clock.settle()
+  await macrotask()
   await clock.settle()
 
   expect(settingsOf(log).rates).toBeNull()
@@ -1021,6 +1350,7 @@ function gatedWorld(on: On, resumed: boolean) {
   })
   on('store.keys', () => ({ value: [...map.keys()] }))
   on('session.cwd', () => ({ value: '/proj' }))
+  on('session.id', () => ({ value: 'session-one' }))
   on('session.messages', () => ({
     value: resumed
       ? [{ role: 'user', text: 'hello', toolUses: [] }, { role: 'assistant', text: 'ok', toolUses: [] }]
@@ -1076,8 +1406,33 @@ test('a write already on its way when /clear lands does not come back', async ($
   await store.clock.settle()
 
   // /clear waits for the write in flight, then deletes: the entry is gone.
-  expect(store.get(base)).toBeUndefined()
-  expect(store.deletes).toContain(base)
+  expect(store.get(sessionKey(base))).toBeUndefined()
+  expect(store.deletes).toContain(sessionKey(base))
+})
+
+test('a late restore adds the stored counts but keeps the latest answering model', async ($, on) => {
+  const base = `reading:${hashText('/proj\nhello')}`
+  const store = gatedWorld(on, true)
+  let gets = 0
+
+  await clear($)
+  store.put(base, { usage: { 'claude-opus-5-5': MILLION }, model: 'claude-opus-5-5', savedAt: 0 })
+  store.holdWhen((key, op) => op === 'get' && key === base && ++gets === 2)
+  const starting = start($)
+  await store.waiting
+  try {
+    await step($, 't1', 0, 'claude-sonnet-5-5')
+  } finally {
+    store.release()
+  }
+  await starting
+  await store.clock.settle()
+
+  expect(await shown($, /2\.00M/)).toBe('2.00M')
+  expect(store.get(base)).toMatchObject({
+    usage: { 'claude-opus-5-5': MILLION, 'claude-sonnet-5-5': MILLION },
+    model: 'claude-sonnet-5-5',
+  })
 })
 
 test('a restore already on its way when /clear lands does not merge back', async ($, on) => {
@@ -1090,7 +1445,7 @@ test('a restore already on its way when /clear lands does not merge back', async
 
   // The second read under the conversation's key is the stored entry; the
   // first is the slot lookup that precedes the claim.
-  store.holdWhen((key, op) => op === 'get' && key.startsWith('reading:') && ++gets === 2)
+  store.holdWhen((key, op) => op === 'get' && key === base && ++gets === 2)
   const starting = start($)
   await store.waiting
 
@@ -1105,4 +1460,147 @@ test('a restore already on its way when /clear lands does not merge back', async
   // The counts the restore was carrying belong to the chat that ended.
   expect(await shown($, /^—$/)).toBe('—')
   expect(store.get(base)).toBeUndefined()
+})
+
+test('a slot claim still in flight when /clear lands does not recreate the entry', async ($, on) => {
+  const base = `reading:${hashText('/proj\nhello')}`
+  const store = gatedWorld(on, true)
+  let sets = 0
+
+  await clear($)
+  store.put(base, { usage: { 'claude-sonnet-5-5': MILLION }, model: 'claude-sonnet-5-5', savedAt: 0 })
+
+  // The first write under the conversation's key is the restore's slot claim.
+  store.holdWhen((key, op) => op === 'set' && key.startsWith('reading:') && ++sets === 1)
+  const starting = start($)
+  await store.waiting
+
+  const clearing = clear($)
+  await macrotask()
+  store.release()
+  await clearing
+  await starting
+  await store.clock.settle()
+
+  // The claim landed before the delete, so /clear is the last word.
+  expect(store.get(base)).toBeUndefined()
+  expect(store.deletes).toContain(base)
+})
+
+test('typing a draft for another model does not inherit the previous model\'s draft', async ($, on) => {
+  // The UI driver submits inputs. Apply the same draft transition as onInput
+  // without pressing Enter, then exercise the mounted model switch and redraw.
+  let value = withRateDraft({
+    ...EMPTY,
+    isMenuOpen: true,
+    model: 'claude-sonnet-5-5',
+    rates: RATES,
+    usage: { 'claude-opus-5-5': MILLION, 'claude-sonnet-5-5': MILLION },
+    drafts: { fx: '7.' },
+  }, 'input', '99')
+  let version = 1
+  on('state.get', () => ({ value: { value: { shape: READING_SHAPE, value }, version } }))
+  on('state.set', (_$, e) => {
+    value = (e as { value: { value: typeof value } }).value.value
+    version += 1
+
+    return { value: { isSet: true, version } }
+  })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await ui.find({ key: 'rate-input' }))?.text).toContain('99')
+
+  await ui.press({ key: 'model' })
+  expect(value.model).toBe('claude-opus-5-5')
+  value = withRateDraft(value, 'output', '40')
+  version += 1
+  await ui.redraw()
+
+  expect((await ui.find({ key: 'rate-output' }))?.text).toContain('40')
+  expect(value.drafts.fx).toBe('7.')
+  expect((await ui.find({ key: 'rate-input' }))?.text).toContain('5')
+  expect((await ui.find({ key: 'rate-input' }))?.text).not.toContain('99')
+  await ui.unmount()
+})
+
+test('a rate typed after another session moved fx reprices file rows at the shared fx', async ($, on) => {
+  const { clock, log } = world(on, {
+    outputTokens: 1_000_000,
+    entries: {
+      rates: null,
+      currency: 'cny',
+      exchangeRate: 7.2,
+    },
+  })
+  on('fs.exists', () => ({ value: true }))
+  on('fs.read', () => ({
+    value: JSON.stringify({
+      currency: 'usd',
+      models: { sonnet: { input: 3, output: 10, cacheRead: 0.3, cacheWrite: 3.75 } },
+    }),
+  }))
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  // Another session moves fx from 7.2 to 8 before this session saves input.
+  log.put('settings', {
+    version: 1,
+    fields: null,
+    rates: null,
+    currency: 'cny',
+    exchangeRate: 8,
+  })
+
+  const ui = await openMenu($)
+  await ui.input({ key: 'rate-input', text: '20' })
+  await clock.settle()
+  await ui.redraw()
+
+  // 1M input at typed ¥20 + 1M output at file's $10 * shared fx 8 = ¥100.00
+  // (not $10 * stale 7.2 + 20 = ¥92.00).
+  expect((await ui.find({ type: 'Text', text: /¥100\.00/ }))?.text).toBe('¥100.00')
+  expect((await ui.find({ key: 'fx' }))?.text).toContain('8')
+  await ui.unmount()
+})
+
+test('an in-flight settings sync tick does not revert a local menu edit', async ($, on) => {
+  const store = gatedWorld(on, false)
+  let held = false
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await store.clock.settle()
+
+  // Hold the next settings read (from the 3s sync timer).
+  store.holdWhen((key, op) => {
+    if (op === 'get' && key === 'settings' && !held) {
+      held = true
+
+      return true
+    }
+
+    return false
+  })
+
+  await store.clock.advance(3000)
+  await macrotask()
+  await store.waiting
+
+  // While the sync tick is holding the old USD snapshot, the user switches to ¥.
+  const ui = await openMenu($)
+  await ui.press({ key: 'cur-cny' })
+  store.release()
+  await store.clock.settle()
+  await macrotask()
+  await store.clock.settle()
+  await ui.redraw()
+
+  // The local switch to ¥ must survive the stale sync tick.
+  expect((await ui.find({ type: 'Text', text: /¥21\.60/ }))?.text).toBe('¥21.60')
+  await ui.unmount()
 })

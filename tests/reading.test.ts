@@ -1,18 +1,45 @@
 import { expect, test } from 'claude-code/testing'
 
-import { count, formatRate, money, percent, rate, seconds, speedOf, turnDelta } from '../hooks/reading'
+import {
+  count,
+  displayWidth,
+  EMPTY,
+  fitText,
+  formatRate,
+  money,
+  percent,
+  rate,
+  seconds,
+  speedOf,
+  turnDelta,
+  withCurrency,
+  withRateDraft,
+} from '../hooks/reading'
+
+test('switching units clears unsubmitted prices, keeping the exchange rate draft', () => {
+  const row = withRateDraft({ ...EMPTY, model: 'opus', drafts: { fx: '7.' } }, 'input', '9')
+
+  expect(withCurrency(row, 'usd').drafts.input).toBe('9')
+  expect(withCurrency(row, 'cny').drafts).toEqual({ fx: '7.' })
+})
 
 test('costs show four decimals below a tenth and two above', () => {
   expect(money(0, '$')).toBe('$0.00')
   expect(money(0.0042, '$')).toBe('$0.0042')
   expect(money(0.5, '$')).toBe('$0.50')
   expect(money(21.6, '¥')).toBe('¥21.60')
+  // A tiny nonzero figure must not read as free.
+  expect(money(0.00004, '$')).toBe('<$0.0001')
+  expect(money(0.00006, '$')).toBe('$0.0001')
 })
 
 test('token counts keep two decimals at k and M', () => {
   expect(count(999)).toBe('999')
   expect(count(1_500)).toBe('1.50k')
   expect(count(1_540_000)).toBe('1.54M')
+  // Rounding across a unit promotes it instead of reading 1000.00 of the old one.
+  expect(count(999_999)).toBe('1.00M')
+  expect(count(999_999_999)).toBe('1.00B')
 })
 
 test('the cache rate is a percentage, a dash with nothing to divide', () => {
@@ -44,6 +71,19 @@ test('a turn costs what the session gained, never less than zero', () => {
   expect(turnDelta(0.5, 1)).toBe(0)
   expect(turnDelta(null, 0.5)).toBeNull()
   expect(turnDelta(0.5, null)).toBeNull()
+})
+
+test('a display width counts CJK and emoji as two cells', () => {
+  expect(displayWidth('abc')).toBe(3)
+  expect(displayWidth('你好')).toBe(4)
+  expect(displayWidth('a你')).toBe(3)
+})
+
+test('a long name is cut to its display budget, never inside a character', () => {
+  expect(fitText('abcdef', 4)).toBe('abc…')
+  expect(fitText('你好世界', 5)).toBe('你好…')
+  expect(fitText('你好', 5)).toBe('你好')
+  expect(fitText('abcdef', 6)).toBe('abcdef')
 })
 
 test('a rate field shows a converted rate without its float tail', () => {

@@ -1,5 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 
+import { joinPath, pluginsDirectory, samePath } from './paths'
 import { isNewer, pluginJsonUrl, repoOf } from './versions'
 
 // ---- the update button's check -------------------------------------------
@@ -15,6 +16,8 @@ let isChecking = false
 // A check that never answers (a fetch or a CLI call stuck) must not leave
 // `isChecking` set forever, which would stop every later check.
 async function within<T>($: EngineInterface, work: Promise<T>, ms: number): Promise<T | undefined> {
+  // Silence a rejection that arrives after the timeout has already won.
+  void work.catch(() => undefined)
   let timer: { cancel: () => void } | undefined
   const timeout = new Promise<undefined>(resolve => {
     timer = $.clock.after(ms, () => resolve(undefined)) as unknown as { cancel: () => void }
@@ -26,46 +29,22 @@ async function within<T>($: EngineInterface, work: Promise<T>, ms: number): Prom
   }
 }
 
-// The directory holding known_marketplaces.json, found by climbing out of the
-// installed copy (`.../.claude/plugins/cache/<market>/<plugin>/<version>`).
-async function pluginsDirectory($: EngineInterface): Promise<string | null> {
-  const sep = $.plugin.root.includes('\\') ? '\\' : '/'
-  let dir = $.plugin.root
-
-  for (let i = 0; i < 6; i += 1) {
-    const cut = dir.lastIndexOf(sep)
-
-    if (cut <= 0) {
-      return null
-    }
-
-    dir = dir.slice(0, cut)
-
-    if (await $.fs.exists(`${dir}${sep}known_marketplaces.json`)) {
-      return dir
-    }
-  }
-
-  return null
-}
-
 // A marketplace install keeps no copy of the folder the version would come
 // from, so the repository recorded for its marketplace is asked directly.
 async function remoteVersion(
   $: EngineInterface,
   marketplace: string,
   installed: string,
-): Promise<string | null> {
+): Promise<string | null | undefined> {
   const dir = await pluginsDirectory($)
 
   if (dir === null) {
     return null
   }
 
-  const sep = dir.includes('\\') ? '\\' : '/'
-  const known: unknown = JSON.parse(await $.fs.read(`${dir}${sep}known_marketplaces.json`))
+  const known: unknown = JSON.parse(await $.fs.read(joinPath(dir, 'known_marketplaces.json')))
 
-  if (known === null || typeof known !== 'object') {
+  if (known === null || typeof known !== 'object' || !Object.prototype.hasOwnProperty.call(known, marketplace)) {
     return null
   }
 
@@ -82,7 +61,7 @@ async function remoteVersion(
   const response = await $.http.fetch(pluginJsonUrl(repo))
 
   if (!response.ok) {
-    return null
+    return undefined
   }
 
   const remote: unknown = JSON.parse(response.text)
@@ -96,14 +75,83 @@ async function remoteVersion(
   return typeof version === 'string' && isNewer(version, installed) ? version : null
 }
 
-async function newerVersion($: EngineInterface): Promise<string | null> {
+/** One `claude plugin list --json` row for this plugin, as far as it is read. */
+export type ListedPlugin = {
+  id: string
+  version: string | null
+  onDisk: string | null
+  scope: string | null
+  installPath: string | null
+}
+
+/**
+ * The row for the copy this band runs from: the same plugin id can be
+ * installed in several scopes, and the check must read and update the one
+ * whose numbers the band is showing. The first valid row is the fallback when
+ * the engine does not report install paths.
+ */
+export function preferred(listed: ListedPlugin[], root: string): ListedPlugin | null {
+  let fallback: ListedPlugin | null = null
+
+  for (const row of listed) {
+    if (row.version === null) {
+      continue
+    }
+
+    if (row.installPath !== null && samePath(row.installPath, root)) {
+      return row
+    }
+
+    if (fallback === null) {
+      fallback = row
+    }
+  }
+
+  return fallback
+}
+
+function listedPlugins(rows: unknown[], prefix: string): ListedPlugin[] {
+  const listed: ListedPlugin[] = []
+
+  for (const raw of rows) {
+    if (raw === null || typeof raw !== 'object') {
+      continue
+    }
+
+    const row = raw as {
+      id?: unknown
+      version?: unknown
+      folderVersion?: unknown
+      scope?: unknown
+      installPath?: unknown
+    }
+
+    if (typeof row.id !== 'string' || !row.id.startsWith(prefix)) {
+      continue
+    }
+
+    listed.push({
+      id: row.id,
+      version: typeof row.version === 'string' ? row.version : null,
+      onDisk: typeof row.folderVersion === 'string' ? row.folderVersion : null,
+      scope: typeof row.scope === 'string' ? row.scope : null,
+      installPath: typeof row.installPath === 'string' ? row.installPath : null,
+    })
+  }
+
+  return listed
+}
+
+type Offer = { version: string; target: UpdateTarget }
+
+async function newerVersion($: EngineInterface): Promise<Offer | null | undefined> {
   const result = await $.process.run(
     ['claude', 'plugin', 'list', '--json'],
     { timeoutMs: 30_000 },
   )
 
   if (result.exitCode !== 0) {
-    return null
+    return undefined
   }
 
   const rows: unknown = JSON.parse(result.stdout)
@@ -113,47 +161,37 @@ async function newerVersion($: EngineInterface): Promise<string | null> {
   }
 
   const prefix = `${$.plugin.name}@`
+  const chosen = preferred(listedPlugins(rows, prefix), $.plugin.root)
 
-  for (const raw of rows) {
-    if (raw === null || typeof raw !== 'object') {
-      continue
-    }
-
-    const row = raw as { id?: unknown; version?: unknown; folderVersion?: unknown }
-
-    if (typeof row.id !== 'string' || !row.id.startsWith(prefix)) {
-      continue
-    }
-
-    const installed = typeof row.version === 'string' ? row.version : null
-    const onDisk = typeof row.folderVersion === 'string' ? row.folderVersion : null
-
-    if (installed === null) {
-      return null
-    }
-
-    // The id names the marketplace too, so the button's own `plugin update`
-    // cannot land on another marketplace's copy of the same name.
-    updateTarget = row.id
-
-    if (onDisk !== null) {
-      // An older folder is a downgrade, not an update waiting to be taken.
-      return isNewer(onDisk, installed) ? onDisk : null
-    }
-
-    return await remoteVersion($, row.id.slice(prefix.length), installed)
+  if (chosen === null || chosen.version === null) {
+    return null
   }
 
-  return null
+  // The id names the marketplace too, so the button's own `plugin update`
+  // cannot land on another marketplace's copy of the same name. The scope
+  // keeps it off a different installation of that id.
+  const version = chosen.onDisk === null
+    ? await remoteVersion($, chosen.id.slice(prefix.length), chosen.version)
+    : isNewer(chosen.onDisk, chosen.version) ? chosen.onDisk : null
+
+  return typeof version === 'string'
+    ? { version, target: { id: chosen.id, scope: chosen.scope } }
+    : version
 }
 
-// The `name@marketplace` id the last check found this plugin under, for the
-// button's own update command.
-let updateTarget: string | null = null
+export type UpdateTarget = {
+  /** The `name@marketplace` id the last check found this plugin under. */
+  id: string
+  /** The installation the id names, when the CLI reported it. */
+  scope: string | null
+}
 
-/** The id `claude plugin update` should be given, or null before a check has found one. */
-export function updateTargetId(): string | null {
-  return updateTarget
+// What the last check found, for the button's own update command.
+let updateTargetValue: UpdateTarget | null = null
+
+/** The target `claude plugin update` should be given, or null before a check. */
+export function updateTarget(): UpdateTarget | null {
+  return updateTargetValue
 }
 
 // After an update, the next ask should not wait out the throttle.
@@ -177,8 +215,17 @@ export async function checkForUpdate($: EngineInterface): Promise<string | null 
   lastCheckAt = now
 
   try {
-    // No answer in time is not "no newer version": keep the last answer.
-    return await within($, newerVersion($), CHECK_TIMEOUT_MS)
+    // Publish the target only with the result that won the race. The CLI
+    // may still finish after a timeout, even after a newer check succeeded.
+    const offer = await within($, newerVersion($), CHECK_TIMEOUT_MS)
+
+    if (offer === undefined) {
+      return undefined
+    }
+
+    updateTargetValue = offer?.target ?? null
+
+    return offer?.version ?? null
   } catch {
     // A check that cannot run leaves the last answer.
     return undefined

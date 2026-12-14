@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { READING_SHAPE } from '../hooks/reading'
+import { packStats } from '../hooks/view'
 import { BAND } from './fixtures'
 
 const READING = {
@@ -94,6 +95,88 @@ test('a narrow band moves the costs to a second line', async ($, on) => {
 
   expect((await ui.find({ type: 'Text', text: /1\.54M/ }))?.text).toBe('1.54M')
   expect((await ui.find({ type: 'Text', text: /\$0\.0421/ }))?.text).toBe('$0.0421')
+
+  // Three packed reading lines; the update button does not fit beside the
+  // last one at 40 columns, so it gets its own aligned line.
+  const tree = await ui.drawn()
+  expect(tree.type === 'Box' ? tree.children?.length : 0).toBe(4)
+  await ui.unmount()
+})
+
+test('narrow readings pack into lines that stay inside the width', () => {
+  const cells = [
+    { key: 'ttft', label: 'TTFT', value: '1.24s', color: 'claude', width: 10 },
+    { key: 'tps', label: 'TPS', value: '52.3 token/s', color: 'claude', width: 16 },
+    { key: 'tokens', label: 'tokens', value: '1.54M', color: 'claude', width: 12 },
+    { key: 'cache', label: 'cache', value: '88.40%', color: 'suggestion', width: 12 },
+    { key: 'turn', label: 'turn', value: '$0.0042', color: 'warning', width: 12 },
+    { key: 'session', label: 'session', value: '$0.0421', color: 'success', width: 15 },
+  ]
+  const indent = 5
+  const wide = packStats(cells, 80, indent)
+  const narrow = packStats(cells, 40, indent)
+
+  // At 80 the first five fit and the session follows; at 40 they pair up.
+  expect(wide.map(line => line.length)).toEqual([5, 1])
+  expect(narrow.map(line => line.length)).toEqual([2, 2, 2])
+
+  for (const line of narrow) {
+    const width = indent + line.reduce((n, cell, index) => n + (index === 0 ? 0 : 2) + cell.width, 0)
+    expect(width).toBeLessThanOrEqual(40)
+  }
+
+  // Short readings (TTFT/TPS still waiting) fit all six on an 80-column line.
+  const short = [
+    { key: 'ttft', label: 'TTFT', value: '—', color: 'claude', width: 6 },
+    { key: 'tps', label: 'TPS', value: '—', color: 'claude', width: 5 },
+    { key: 'tokens', label: 'tokens', value: '148.61M', color: 'claude', width: 14 },
+    { key: 'cache', label: 'cache', value: '99.10%', color: 'suggestion', width: 12 },
+    { key: 'turn', label: 'turn', value: '$0.00', color: 'warning', width: 10 },
+    { key: 'session', label: 'session', value: '$7.81', color: 'success', width: 13 },
+  ]
+
+  expect(packStats(short, 80, indent).map(line => line.length)).toEqual([6])
+
+  // The rendered indent is wider than the test's 5 (the menu button's pill);
+  // at 78 columns the five shorter readings still fit with `turn`, leaving
+  // only `session` for line two.
+  const renderedIndent = 7
+  const screenshot = [
+    { key: 'ttft', label: 'TTFT', value: '2.41s', color: 'claude', width: 10 },
+    { key: 'tps', label: 'TPS', value: '211 token/s', color: 'claude', width: 15 },
+    { key: 'tokens', label: 'tokens', value: '60.27k', color: 'claude', width: 13 },
+    { key: 'cache', label: 'cache', value: '50.05%', color: 'suggestion', width: 12 },
+    { key: 'turn', label: 'turn', value: '$0.0302', color: 'warning', width: 12 },
+    { key: 'session', label: 'session', value: '$0.0316', color: 'success', width: 15 },
+  ]
+
+  expect(packStats(short, 78, renderedIndent).map(line => line.length)).toEqual([6])
+  expect(packStats(screenshot, 78, renderedIndent).map(line => line.length)).toEqual([5, 1])
+})
+
+test('a narrow menu stacks its controls and keeps every field reachable', async ($, on) => {
+  on('state.get', () => ({
+    value: {
+      value: { shape: READING_SHAPE, value: { ...READING, isMenuOpen: true, currency: 'cny' } },
+      version: 1,
+    },
+  }))
+
+  const ui = await $.ui.mount({
+    ...BAND,
+    surface: 'desktop',
+    props: { ...BAND.props, bodyColumns: 40 },
+  })
+
+  // The toggles, currency/model row and rate fields all survive the stacked
+  // narrow layout; the fx field appears under ¥.
+  for (const key of [
+    'f-ttft', 'f-session', 'cur-usd', 'cur-cny', 'model', 'fx', 'reset-rates',
+    'rate-input', 'rate-output', 'rate-cacheRead', 'rate-cacheWrite',
+  ]) {
+    expect(await ui.find({ key })).toBeDefined()
+  }
+
   await ui.unmount()
 })
 
@@ -109,6 +192,22 @@ test('the update button counts toward the width the wide row needs', async ($, o
 
   expect(tree.type === 'Box' ? tree.children?.length : 0).toBe(2)
   await ui.unmount()
+})
+
+test('the update button moves down when only its text would fit', async ($, on) => {
+  on('state.get', () => ({
+    value: { value: { shape: READING_SHAPE, value: READING }, version: 1 },
+  }))
+
+  // The readings use 94 columns. A gap, 12 letters and the button's two
+  // edges need 16 more columns.
+  for (const bodyColumns of [108, 110]) {
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop', props: { ...BAND.props, bodyColumns } })
+    const actionLine = await ui.find({ key: 'action-line' })
+    expect(actionLine !== undefined).toBe(bodyColumns < 110)
+    expect(await ui.find({ key: 'update' })).toBeDefined()
+    await ui.unmount()
+  }
 })
 
 test('a band with no width to go by draws the two-line row', async ($, on) => {
@@ -539,9 +638,9 @@ test('the menu lists what each model moved and cost', async ($, on) => {
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
 
   expect((await ui.find({ type: 'Text', text: /^by model$/ }))?.text).toBe('by model')
-  expect((await ui.find({ type: 'Text', text: /claude-opus-5-5 {2}2\.00M {2}\$10\.00/ }))?.text)
-    .toBe('claude-opus-5-5  2.00M  $10.00')
-  expect((await ui.find({ type: 'Text', text: /claude-sonnet-5-5 {2}1\.00M {2}\$3\.00/ }))?.text)
+  expect((await ui.find({ type: 'Text', text: /claude-opus-5-5 +2\.00M {2}\$10\.00/ }))?.text)
+    .toBe('claude-opus-5-5    2.00M  $10.00')
+  expect((await ui.find({ type: 'Text', text: /claude-sonnet-5-5 +1\.00M {2}\$3\.00/ }))?.text)
     .toBe('claude-sonnet-5-5  1.00M  $3.00')
   await ui.unmount()
 })
@@ -558,5 +657,22 @@ test('the update button says it is working', async ($, on) => {
   const button = await ui.find({ type: 'Button', key: 'update' })
 
   expect((button as { props?: { label?: string } } | undefined)?.props?.label).toBe('updating…')
+  await ui.unmount()
+})
+
+test('narrow lines separate adjacent readings with two spaces, matching packStats', async ($, on) => {
+  on('state.get', () => ({
+    value: { value: { shape: READING_SHAPE, value: READING }, version: 1 },
+  }))
+
+  const ui = await $.ui.mount({
+    ...BAND,
+    surface: 'desktop',
+    props: { ...BAND.props, bodyColumns: 78 },
+  })
+  // Text nodes lose their JSX keys when serialized. Check the rendered
+  // neighbors so a missing separator or a misplaced line break fails too.
+  const first = await ui.find({ key: 'line-0' })
+  expect(first?.text).toContain('TTFT 1.24s  TPS 52.3 token/s')
   await ui.unmount()
 })

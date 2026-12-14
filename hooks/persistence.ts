@@ -1,8 +1,10 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { Tokens, UsageTable } from '../types'
-import { hashText, ownerDigest, readOwner, sameOwner } from './keys'
+import { canonicalText, hashText, ownerDigest, readOwner, sameOwner } from './keys'
 import type { Owner } from './keys'
+import { canonicalPath } from './paths'
+import { safeModelId } from './pricing'
 import { legacyTable, readTable } from './usage'
 
 // ---- what outlives a session ---------------------------------------------
@@ -139,36 +141,59 @@ async function findSlot($: EngineInterface, claim: boolean): Promise<Slot | null
       return null
     }
 
+    const canonicalCwd = canonicalPath(cwd)
+    const canonicalOpening = canonicalText(opening.text)
     const identity = `${uuid ? 'm' : 's'}:${ownerDigest(id)}`
-    const owner = { cwd, opener: ownerDigest(opening.text), identity }
-    const base = `reading:${hashText(`${cwd}\n${opening.text}`)}`
-    const key = `${base}:${identity}`
-    const saved = await $.store.get(key)
+    const owner = { cwd: canonicalCwd, opener: ownerDigest(canonicalOpening), identity }
+    const rawBase = `reading:${hashText(`${cwd}\n${opening.text}`)}`
+    const canonicalBase = `reading:${hashText(`${canonicalCwd}\n${canonicalOpening}`)}`
+    // The canonical key first; the raw one keeps entries written before the
+    // cwd and opener were normalized readable.
+    const bases = canonicalBase === rawBase ? [canonicalBase] : [canonicalBase, rawBase]
+    const keys = bases.map(base => `${base}:${identity}`)
+    const blocked = new Set<string>()
 
-    if (epoch !== at) {
-      return null
-    }
+    for (const key of keys) {
+      const saved = await $.store.get(key)
 
-    if (saved !== null) {
+      if (epoch !== at) {
+        return null
+      }
+
+      if (saved === null) {
+        continue
+      }
+
       const stamped = readOwner(saved)
 
       if (stamped === null || stamped.identity !== identity
-        || !sameOwner(stamped, cwd, opening.text, owner.opener)) {
-        return null
+        || !sameOwner(stamped, canonicalCwd, opening.text, owner.opener)) {
+        blocked.add(key)
+        continue
       }
 
       return claimSlot($, key, owner, saved, claim, at)
     }
 
     if (messages.some(message => message.role === 'assistant')) {
-      const previous = await previousSlot($, base, owner, opening.text, at)
+      for (const base of bases) {
+        const previous = await previousSlot($, base, owner, opening.text, at)
 
-      if (previous !== null) {
-        return claimSlot($, previous.key, owner, previous.saved, claim, at)
+        if (previous !== null) {
+          return claimSlot($, previous.key, owner, previous.saved, claim, at)
+        }
       }
     }
 
-    return claim && epoch === at ? claimSlot($, key, owner, null, true, at) : null
+    if (!claim) {
+      return null
+    }
+
+    // Claim the normalized key unless another conversation already owns it;
+    // then try the raw key so this conversation still gets a slot of its own.
+    const target = keys.find(key => !blocked.has(key))
+
+    return target === undefined ? null : claimSlot($, target, owner, null, true, at)
   } catch {
     return null
   }
@@ -269,7 +294,8 @@ export async function storedEntry($: EngineInterface): Promise<Entry | null | un
   }
 
   const record = saved as { usage?: unknown; tokens?: unknown; model?: unknown }
-  const model = typeof record.model === 'string' ? record.model : null
+  const savedModel = typeof record.model === 'string' ? safeModelId(record.model) : null
+  const model = savedModel === 'unknown' ? null : savedModel
   // The current save holds a row per model; an older one holds three totals.
   const current = readTable(record.usage)
   const legacy = readLegacyTokens(record.tokens)

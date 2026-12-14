@@ -10,6 +10,29 @@ export function joinPath(dir: string, ...parts: string[]): string {
   return [dir.replace(/[\\/]+$/, ''), ...parts].join(separatorOf(dir))
 }
 
+/**
+ * A path in one form for identity: separators unified, trailing separators
+ * dropped and, on Windows, case folded. A session's cwd must hash the same
+ * however the engine happened to spell it.
+ */
+export function canonicalPath(path: string): string {
+  let out = path.replace(/\\/g, '/')
+
+  if (out.length > 1) {
+    out = out.replace(/\/+$/, '')
+  }
+
+  if (out === '') {
+    out = '/'
+  }
+
+  const windows = path.includes('\\')
+    || /^[A-Za-z]:/.test(out)
+    || out.startsWith('//')
+
+  return windows ? out.toLowerCase() : out
+}
+
 /** Whether two filesystem paths refer to the same location across separators and Windows case. */
 export function samePath(left: string, right: string): boolean {
   const a = left.replace(/\\/g, '/').replace(/\/+$/, '')

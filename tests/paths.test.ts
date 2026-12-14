@@ -1,7 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 
-import { joinPath, pluginsDirectory, samePath, separatorOf } from '../hooks/paths'
+import { canonicalPath, joinPath, pluginsDirectory, samePath, separatorOf } from '../hooks/paths'
 
 function engine(root: string, files: string[]): EngineInterface {
   const known = new Set(files)
@@ -52,4 +52,11 @@ test('pluginsDirectory handles trailing slashes and mixed separators', async () 
     .toBe('C:\\Users\\me\\.claude\\plugins')
   expect(samePath('C:\\Users\\Me\\p\\', 'c:/users/me/p')).toBe(true)
   expect(samePath('/home/me/p/', '/home/me/p')).toBe(true)
+})
+
+test('a path is canonical for identity across case and separators', () => {
+  expect(canonicalPath('C:\\Users\\Me\\P\\')).toBe('c:/users/me/p')
+  expect(canonicalPath('c:/users/me/p/')).toBe('c:/users/me/p')
+  expect(canonicalPath('/home/me/p/')).toBe('/home/me/p')
+  expect(canonicalPath('/')).toBe('/')
 })

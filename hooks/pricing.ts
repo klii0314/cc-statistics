@@ -1,4 +1,5 @@
 import type { Rates, StoredPricing, UsageCounts } from '../types'
+import { hashText } from './keys'
 
 /**
  * What `pricing.json` holds: a rate row per model, a fallback row, and a
@@ -85,10 +86,44 @@ export function readRates(raw: unknown): Rates | null {
 export function isModelKey(name: string): boolean {
   return typeof name === 'string'
     && name !== ''
+    && name.length <= 256
+    // A newline, escape sequence or bidi control would break the band's line,
+    // reorder it, or forge a log line; no real model id needs one.
+    && !/[\u0000-\u001f\u007f-\u009f]/.test(name)
+    && !/\p{Cf}/u.test(name)
     && name !== 'prototype'
     // Every inherited Object name (`toString`, `valueOf`, `__proto__`, …)
     // would read a function from the prototype instead of a row of counts.
     && !(name in Object.prototype)
+}
+
+/**
+ * A model id fit to be a row key and a label: missing or unusable ids fall
+ * back to `unknown`, control and escape sequences are removed, and a very long
+ * id is shortened with a hash so two long ids cannot collapse into one row.
+ */
+export function safeModelId(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    return 'unknown'
+  }
+
+  const cleaned = raw
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+    .replace(/\p{Cf}/gu, '')
+    .trim()
+
+  if (!isModelKey(cleaned)) {
+    return 'unknown'
+  }
+
+  if (cleaned.length <= 128) {
+    return cleaned
+  }
+
+  const head = [...cleaned].slice(0, 96).join('')
+
+  return `${head}~${hashText(cleaned).slice(0, 8)}`
 }
 
 /**

@@ -1,8 +1,15 @@
+import { samePath } from './paths'
+
 /**
  * The opening text and message UUID (or session ID) are stored as digests.
  * Older entries lack identity and may still have the raw opening text.
  */
 export type Owner = { cwd: string; opener: string; identity?: string }
+
+/** An opener in one form for identity: line endings unified, outer spaces gone. */
+export function canonicalText(text: string): string {
+  return text.replace(/\r\n?/g, '\n').trim()
+}
 
 export function readOwner(raw: unknown): Owner | null {
   if (raw === null || typeof raw !== 'object') {
@@ -38,7 +45,8 @@ export function ownerDigest(text: string): string {
 }
 
 export function sameOwner(stamped: Owner, cwd: string, text: string, digest: string): boolean {
-  if (stamped.cwd !== cwd) {
+  // The stored path may predate the canonical form, so compare as paths.
+  if (!samePath(stamped.cwd, cwd)) {
     return false
   }
 
@@ -46,7 +54,14 @@ export function sameOwner(stamped: Owner, cwd: string, text: string, digest: str
     return true
   }
 
-  // An entry from before the digest was kept holds the opener itself: match
-  // it exactly, and the claim that follows rewrites it with the digest.
-  return !stamped.opener.startsWith('v2:') && stamped.opener === text
+  const canonical = canonicalText(text)
+
+  // An entry written before the opener was canonical keeps a digest of the
+  // raw text; one from before digests keeps the text itself.
+  if (stamped.opener === ownerDigest(canonical) || stamped.opener === ownerDigest(text)) {
+    return true
+  }
+
+  return !stamped.opener.startsWith('v2:')
+    && (stamped.opener === text || stamped.opener === canonical)
 }

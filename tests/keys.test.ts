@@ -32,3 +32,19 @@ test('a record without both owner strings is no owner at all', () => {
   expect(readOwner({ cwd: '/p' })).toBeNull()
   expect(readOwner(null)).toBeNull()
 })
+
+test('an owner matches a Windows path in any case or separator', () => {
+  const digest = ownerDigest('hello')
+
+  expect(sameOwner({ cwd: 'C:\\Work', opener: digest }, 'c:/work', 'hello', digest)).toBe(true)
+  expect(sameOwner({ cwd: 'C:/Work/', opener: digest }, 'c:\\work', 'hello', digest)).toBe(true)
+  expect(sameOwner({ cwd: 'C:\\Other', opener: digest }, 'c:/work', 'hello', digest)).toBe(false)
+})
+
+test('an opener matches across line endings while new keys use one form', () => {
+  const digest = ownerDigest('a\nb')
+
+  expect(sameOwner({ cwd: '/p', opener: digest }, '/p', 'a\r\nb', digest)).toBe(true)
+  // An entry from before canonicalization holds the raw text's digest.
+  expect(sameOwner({ cwd: '/p', opener: ownerDigest('a\r\nb') }, '/p', 'a\r\nb', digest)).toBe(true)
+})

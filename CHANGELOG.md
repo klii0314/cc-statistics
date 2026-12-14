@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Shared settings are saved per setting, so two sessions changing different
+  menu choices can no longer overwrite each other.
+- A settling response is priced with the rate table in force when it lands,
+  not the one captured before the stream finished.
+- Conversation identity canonicalizes the directory's separators and Windows
+  case and the opening message's line endings, so a resume finds the same
+  totals.
+- A missing or unusable model id is counted under `unknown` rather than
+  dropped, and model ids are stripped of control, escape and bidi characters
+  before they reach a row key, the band or the log.
+
 ## 0.13.7 — 2026-12-14
 
 - Chats in the same directory with identical opening messages now have

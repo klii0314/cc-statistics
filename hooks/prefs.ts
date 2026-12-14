@@ -1,16 +1,40 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { Fields, Rates, StoredPricing } from '../types'
-import { readFields } from './fields'
+import { readFields, sameFields } from './fields'
 import { isModelKey, readRateFields, readRates } from './pricing'
 
-// Every setting the sessions share lives in one record, so a session reads the
-// store once to follow what another session changed. An install from before
-// this was merged still has four keys; they are folded into the record the
-// first time they are read.
+// Each setting has its own key, so two sessions changing different settings
+// cannot overwrite each other's value in a read-modify-write race. The `settings`
+// record below is still written as a readable mirror for older builds and for
+// a value not yet stored under its own key; it is not authoritative once that
+// key exists.
 const SETTINGS_KEY = 'settings'
 const SETTINGS_VERSION = 1
 const LEGACY_KEYS = ['fields', 'rates', 'currency', 'exchangeRate'] as const
+const SETTING_KEYS = {
+  fields: 'settings:fields',
+  rates: 'settings:rates',
+  currency: 'settings:currency',
+  exchangeRate: 'settings:exchangeRate',
+} as const
+
+type SettingName = keyof typeof SETTING_KEYS
+type StoredSetting = { value: unknown }
+
+function readStoredSetting(raw: unknown): StoredSetting | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+
+  const record = raw as { value?: unknown }
+
+  return Object.prototype.hasOwnProperty.call(record, 'value') ? { value: record.value } : null
+}
+
+function sameFieldsOrNull(a: Fields | null, b: Fields | null): boolean {
+  return a === null || b === null ? a === b : sameFields(a, b)
+}
 
 /** How often a session reads the shared settings back. */
 export const SETTINGS_SYNC_MS = 3000
@@ -125,14 +149,26 @@ function readRecord(raw: Record<string, unknown>): Settings {
   }
 }
 
-type Loaded = { settings: Settings; legacy: boolean }
+type Loaded = {
+  settings: Settings
+  /** True when at least one value came from the older four-key layout. */
+  legacy: boolean
+  /** True when rates came from a saved record rather than a legacy key. */
+  ratesFromRecord: boolean
+}
 
-async function readSettings($: EngineInterface): Promise<Loaded | null> {
+// The record and keys older builds wrote: a fallback for a setting that has
+// not been written under its own key yet.
+async function readOldSettings($: EngineInterface): Promise<Loaded | null> {
   try {
     const raw = await $.store.get(SETTINGS_KEY)
 
     if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
-      return { settings: readRecord(raw as Record<string, unknown>), legacy: false }
+      return {
+        settings: readRecord(raw as Record<string, unknown>),
+        legacy: false,
+        ratesFromRecord: true,
+      }
     }
 
     const [fields, rates, currency, exchangeRate] = await Promise.all(
@@ -147,6 +183,62 @@ async function readSettings($: EngineInterface): Promise<Loaded | null> {
         exchangeRate: isExchangeRate(exchangeRate) ? exchangeRate : null,
       },
       legacy: true,
+      ratesFromRecord: false,
+    }
+  } catch {
+    // A store that cannot be read is not a store with everything unset: the
+    // caller keeps the values it already has and asks again later.
+    return null
+  }
+}
+
+async function readSettings($: EngineInterface): Promise<Loaded | null> {
+  try {
+    const [fieldsRaw, ratesRaw, currencyRaw, exchangeRaw] = await Promise.all(
+      (Object.keys(SETTING_KEYS) as SettingName[]).map(name => $.store.get(SETTING_KEYS[name])),
+    )
+    const fields = readStoredSetting(fieldsRaw)
+    const rates = readStoredSetting(ratesRaw)
+    const currency = readStoredSetting(currencyRaw)
+    const exchangeRate = readStoredSetting(exchangeRaw)
+    const any = fields !== null || rates !== null || currency !== null || exchangeRate !== null
+
+    if (!any) {
+      return readOldSettings($)
+    }
+
+    const missing = fields === null || rates === null || currency === null || exchangeRate === null
+    const old = missing ? await readOldSettings($) : null
+
+    if (missing && old === null) {
+      // The keys that are not written yet cannot be read from the old record
+      // either: keep the values this session already has rather than taking
+      // an unreadable store for an empty one.
+      return null
+    }
+
+    const base = old?.settings ?? {
+      fields: null,
+      rates: null,
+      currency: null,
+      exchangeRate: null,
+    }
+
+    return {
+      settings: {
+        fields: fields === null ? base.fields : readFields(fields.value),
+        rates: rates === null ? base.rates : readStoredPricing(rates.value),
+        currency: currency === null
+          ? base.currency
+          : isCurrency(currency.value) ? currency.value : null,
+        exchangeRate: exchangeRate === null
+          ? base.exchangeRate
+          : isExchangeRate(exchangeRate.value) ? exchangeRate.value : null,
+      },
+      legacy: old?.legacy ?? false,
+      // A per-setting key is a saved choice even when its value is null; a
+      // missing key falls back to the record or the older four-key layout.
+      ratesFromRecord: rates !== null ? true : (old?.ratesFromRecord ?? false),
     }
   } catch {
     // A store that cannot be read is not a store with everything unset: the
@@ -201,6 +293,7 @@ function updateSettings(
   $: EngineInterface,
   change: (current: Settings, fromRecord: boolean) => Settings,
   track = true,
+  perSettingKeys = true,
 ): Promise<void> {
   if (track) {
     writeRevision += 1
@@ -217,9 +310,40 @@ function updateSettings(
         return
       }
 
+      const current = loaded.settings
+      const changed = change(current, loaded.ratesFromRecord)
+      const writes: Promise<void>[] = []
+
+      // Only the settings this call changes go to their own keys: another
+      // session editing a different setting writes a different key, so neither
+      // can overwrite the other. A migration from an older build writes the
+      // mirror only: it must not replace a setting another session just saved
+      // under that setting's key.
+      if (perSettingKeys) {
+        if (!sameFieldsOrNull(current.fields, changed.fields)) {
+          writes.push($.store.set(SETTING_KEYS.fields, { value: changed.fields }))
+        }
+
+        if (!sameRates(current.rates, changed.rates)) {
+          writes.push($.store.set(SETTING_KEYS.rates, { value: changed.rates }))
+        }
+
+        if (current.currency !== changed.currency) {
+          writes.push($.store.set(SETTING_KEYS.currency, { value: changed.currency }))
+        }
+
+        if (current.exchangeRate !== changed.exchangeRate) {
+          writes.push($.store.set(SETTING_KEYS.exchangeRate, { value: changed.exchangeRate }))
+        }
+      }
+
+      await Promise.all(writes)
+
+      // The mirror keeps older builds and a not-yet-written setting readable.
+      // It is a convenience only: reads prefer the per-setting keys above.
       await $.store.set(SETTINGS_KEY, {
         version: SETTINGS_VERSION,
-        ...change(loaded.settings, !loaded.legacy),
+        ...changed,
       })
       await dropLegacy($)
     } catch {
@@ -265,7 +389,7 @@ export async function loadSettings($: EngineInterface): Promise<Settings | null>
       rates: current.rates ?? (fromRecord ? null : legacy.rates),
       currency: current.currency ?? legacy.currency,
       exchangeRate: current.exchangeRate ?? legacy.exchangeRate,
-    }), false)
+    }), false, false)
   }
 
   return loaded.settings

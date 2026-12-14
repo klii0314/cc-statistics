@@ -72,6 +72,7 @@ type WorldOptions = {
   opener?: string
   uuid?: string
   sessionId?: string
+  cwd?: string
   entries?: Record<string, unknown>
   outputTokens?: number
   /** What the engine's ledger reports, in US dollars. */
@@ -81,6 +82,8 @@ type WorldOptions = {
   failStream?: boolean
   /** Milliseconds to wait before each step's first token, by step index. */
   stepDelays?: number[]
+  /** Report the stop chunk's usage without a model id. */
+  omitModel?: boolean
 }
 
 // The world beneath the plugin: a held clock, an in-memory store holding the
@@ -95,10 +98,11 @@ function world(on: On, options: WorldOptions = {}) {
   let opener = options.opener ?? 'hello'
   let uuid = options.uuid
   let sessionId = options.sessionId ?? 'session-one'
+  let cwd = options.cwd ?? '/proj'
   let answered = false
   const output = options.outputTokens ?? 0
 
-  on('session.cwd', () => ({ value: '/proj' }))
+  on('session.cwd', () => ({ value: cwd }))
   if (options.failLedger) {
     on('ui.log', () => ({ value: undefined }))
   }
@@ -143,8 +147,16 @@ function world(on: On, options: WorldOptions = {}) {
       await clock.advance(delay)
     }
 
+    const usage = counts(e.model, 1_000_000, output)
+
     yield { kind: 'text', index: 0, text: 'ok' }
-    yield { kind: 'stop', stopReason: 'end_turn', usage: counts(e.model, 1_000_000, output) }
+    yield {
+      kind: 'stop',
+      stopReason: 'end_turn',
+      usage: options.omitModel
+        ? ({ ...usage, model: undefined } as unknown as typeof usage)
+        : usage,
+    }
     answered = true
 
     return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: null }
@@ -156,6 +168,9 @@ function world(on: On, options: WorldOptions = {}) {
     toasts,
     setOpener: (text: string) => {
       opener = text
+    },
+    setCwd: (text: string) => {
+      cwd = text
     },
     switchChat: (id: string, message: string | undefined, resumed: boolean) => {
       sessionId = id
@@ -213,6 +228,29 @@ function settingsOf(log: { get: (key: string) => unknown }) {
   }
 }
 
+type SettingsPatch = {
+  fields?: Record<string, boolean> | null
+  rates?: { currency?: string; models?: Record<string, Record<string, number>> } | null
+  currency?: string | null
+  exchangeRate?: number | null
+}
+
+// Another session's save: the per-setting keys the plugin reads, plus the
+// readable mirror older builds wrote.
+function putSettings(
+  log: { get: (key: string) => unknown; put: (key: string, value: unknown) => void },
+  patch: SettingsPatch,
+): void {
+  const settings = { version: 1, ...settingsOf(log), ...patch }
+  log.put('settings', settings)
+
+  for (const name of ['fields', 'rates', 'currency', 'exchangeRate'] as const) {
+    if (Object.prototype.hasOwnProperty.call(patch, name)) {
+      log.put(`settings:${name}`, { value: settings[name] })
+    }
+  }
+}
+
 test('the four keys an older build wrote become one record', async ($, on) => {
   const fields = { ttft: false, tps: true, tokens: true, cache: true, turn: true, session: true }
   const { clock, log } = world(on, {
@@ -223,9 +261,9 @@ test('the four keys an older build wrote become one record', async ($, on) => {
   await start($)
   await clock.settle()
 
-  // The first read folds them into one record and drops the old keys, so
-  // every later read is a single get. The rates are stamped with the unit
-  // they are read in now.
+  // The first read folds them into the mirror and drops the old keys; each
+  // setting moves to its own key when it is next saved. The rates are stamped
+  // with the unit they are read in now.
   expect(log.get('settings')).toEqual({
     version: 1,
     fields,
@@ -598,7 +636,7 @@ test('an entry stamped with its conversation reads back with its counts intact',
   expect(log.sets).not.toContain(`${key}:2`)
 })
 
-test('a response whose model id cannot be a table key is not counted', async ($, on) => {
+test('a response whose model id cannot be a table key counts under unknown', async ($, on) => {
   const { clock } = world(on, { usd: 0.5, entries: { rates: null } })
 
   await clear($)
@@ -607,10 +645,47 @@ test('a response whose model id cannot be a table key is not counted', async ($,
   await step($, 't1', 0, '__proto__')
   await clock.settle()
 
-  // Reading the row would take the table's prototype for the counts and turn
-  // every sum into NaN, so the response is left out altogether.
-  expect(await shown($, /^—$/)).toBe('—')
+  // The id must not become a row key or reach the prototype, but the tokens
+  // it reported are real and still count.
+  expect(await shown($, /1\.00M/)).toBe('1.00M')
   expect(await shown($, /\$0\.50/)).toBe('$0.50')
+})
+
+test('a response with no model id still counts its tokens under unknown', async ($, on) => {
+  const { clock } = world(on, { usd: 0.5, omitModel: true, entries: { rates: null } })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  expect(await shown($, /1\.00M/)).toBe('1.00M')
+  expect(await shown($, /\$0\.50/)).toBe('$0.50')
+})
+
+test('a resumed conversation finds its total when Windows path casing changes', async ($, on) => {
+  const { clock, log, setCwd } = world(on, {
+    cwd: 'C:\\Work',
+    usd: 0.5,
+    entries: { rates: null },
+  })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  expect(await shown($, /1\.00M/)).toBe('1.00M')
+
+  // The same directory, spelled with another case and separator. A resume
+  // must find the entry written above, not start a second one at zero.
+  await $.session.end({ reason: 'resume', sessionId: 's', resume: { id: 's' } })
+  setCwd('c:/work')
+  await start($)
+
+  expect(await shown($, /1\.00M/)).toBe('1.00M')
 })
 
 test('a malformed pricing.json warns once, not at every turn', async ($, on) => {
@@ -1138,7 +1213,7 @@ test('a rate typed here keeps a rate another session just saved', async ($, on) 
   await clock.settle()
 
   // Another session saves a rate for a model this one has not seen.
-  log.put('settings', {
+  putSettings(log, {
     rates: { models: { 'claude-opus-5-5': { input: 5 } } },
   })
 
@@ -1164,7 +1239,7 @@ test('a rate typed after another session cleared the rates does not bring the ol
   await clock.settle()
 
   // Another session resets the rates after this row read them.
-  log.put('settings', { version: 1, fields: null, rates: null, currency: null, exchangeRate: null })
+  putSettings(log, { fields: null, rates: null, currency: null, exchangeRate: null })
 
   const ui = await openMenu($)
   await ui.input({ key: 'rate-input', text: '9' })
@@ -1192,8 +1267,7 @@ test('a rate typed while another session changed fx uses the shared fx', async (
   await clock.settle()
 
   // Another session moves fx to 8 after this row read 7.2.
-  log.put('settings', {
-    version: 1,
+  putSettings(log, {
     fields: null,
     rates: { models: { opus: { input: 3 } }, currency: 'usd' },
     currency: 'cny',
@@ -1298,7 +1372,7 @@ test('what another session saved reaches this one on the next tick', async ($, o
   // Another session dropped its rates and chose yuan at 8. Nothing in this
   // session does anything: three seconds on, the timer's tick reads the
   // store once and reprices. The ledger's $0.50 at 8 yuan to the dollar.
-  log.put('settings', { version: 1, fields: null, rates: null, currency: 'cny', exchangeRate: 8 })
+  putSettings(log, { fields: null, rates: null, currency: 'cny', exchangeRate: 8 })
   await clock.advance(3000)
   await macrotask()
   await clock.settle()
@@ -1546,8 +1620,7 @@ test('a rate typed after another session moved fx reprices file rows at the shar
   await clock.settle()
 
   // Another session moves fx from 7.2 to 8 before this session saves input.
-  log.put('settings', {
-    version: 1,
+  putSettings(log, {
     fields: null,
     rates: null,
     currency: 'cny',
@@ -1578,7 +1651,7 @@ test('an in-flight settings sync tick does not revert a local menu edit', async 
 
   // Hold the next settings read (from the 3s sync timer).
   store.holdWhen((key, op) => {
-    if (op === 'get' && key === 'settings' && !held) {
+    if (op === 'get' && key === 'settings:fields' && !held) {
       held = true
 
       return true

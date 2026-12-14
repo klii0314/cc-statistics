@@ -9,6 +9,7 @@ import {
   parsePricing,
   ratesFor,
   retyped,
+  safeModelId,
   withRates,
   withTypedRate,
 } from '../hooks/pricing'
@@ -124,6 +125,25 @@ test('a name inherited from Object is not a model key', () => {
   expect(isModelKey('valueOf')).toBe(false)
   expect(isModelKey('hasOwnProperty')).toBe(false)
   expect(isModelKey('__proto__')).toBe(false)
+})
+
+test('a model id is made safe to store and draw', () => {
+  expect(safeModelId(undefined)).toBe('unknown')
+  expect(safeModelId(42)).toBe('unknown')
+  expect(safeModelId('__proto__')).toBe('unknown')
+  expect(safeModelId('   ')).toBe('unknown')
+  expect(safeModelId('  claude-sonnet  ')).toBe('claude-sonnet')
+  expect(safeModelId('bad\nname')).toBe('badname')
+  expect(safeModelId('\u001b[31mred')).toBe('red')
+  expect(safeModelId('a‮b')).toBe('ab')
+  expect(isModelKey('bad\nname')).toBe(false)
+
+  const long = 'x'.repeat(300)
+  const short = safeModelId(long)
+
+  expect(short).not.toBe(long)
+  expect(short.length).toBeLessThanOrEqual(128)
+  expect(isModelKey(short)).toBe(true)
 })
 
 test('the file\'s rows scale into the chosen currency', () => {

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Fields, Rates, Reading, StoredPricing } from '../types'
+import type { Fields, Rates, Reading, StoredPricing, UsageCounts } from '../types'
 import { sameFields } from './fields'
 import {
   endConversation,
@@ -12,7 +12,7 @@ import {
   storedKey,
 } from './persistence'
 import type { Entry } from './persistence'
-import { hasRates, isModelKey, ratesFor, withRates, withTypedRate } from './pricing'
+import { hasRates, isModelKey, ratesFor, safeModelId, withRates, withTypedRate } from './pricing'
 import type { Pricing } from './pricing'
 import { loadPricing } from './pricing-file'
 import {
@@ -100,6 +100,46 @@ function logViewFailure(log: (line: string) => void, error: unknown): void {
     log(line)
   } catch {
     // The log is best-effort too.
+  }
+}
+
+/** One response's counts with a model row safe to store and draw. */
+type ReportedUsage = {
+  usage: UsageCounts & { model: string }
+  /** The model to show in the menu, or null when the id was unusable. */
+  model: string | null
+  /** True when the response's model id was missing or could not be a key. */
+  unusable: boolean
+}
+
+function countOf(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0
+}
+
+/**
+ * Reads a response's usage without trusting its model id. A provider or an
+ * engine version may omit the id, or a relay may report one that cannot be a
+ * key; its tokens are still real, so they are counted under `unknown` rather
+ * than dropped.
+ */
+function reportedUsage(raw: unknown): ReportedUsage | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+
+  const record = raw as Record<string, unknown>
+  const model = safeModelId(record.model)
+
+  return {
+    usage: {
+      model,
+      input_tokens: countOf(record.input_tokens),
+      output_tokens: countOf(record.output_tokens),
+      cache_read_input_tokens: countOf(record.cache_read_input_tokens),
+      cache_creation_input_tokens: countOf(record.cache_creation_input_tokens),
+    },
+    model: model === 'unknown' ? null : model,
+    unusable: model === 'unknown' && record.model !== 'unknown',
   }
 }
 
@@ -434,13 +474,8 @@ export const register: Register = on => {
     return `cc-statistics: no pricing row matches ${model}; its tokens are priced at $0`
   }
 
-  // A model id that cannot be a table's key is not counted at all.
-  const usable = (usage: { model: string } | null | undefined): boolean => {
-    return usage !== null && usage !== undefined && isModelKey(usage.model)
-  }
-
-  const skippedNote = (model: string): string | null => {
-    const line = `cc-statistics: ignoring the token counts reported for model id ${model}`
+  const unusableNote = (): string | null => {
+    const line = 'cc-statistics: a response reported no usable model id; its tokens are counted under unknown'
 
     if (warned.has(line)) {
       return null
@@ -867,18 +902,18 @@ export const register: Register = on => {
 
           if (chunk.kind === 'stop') {
             const stoppedAt = await nowMs()
-            const reported = chunk.usage
-            const usage = usable(reported) ? reported : null
+            const reported = reportedUsage(chunk.usage)
+            const usage = reported?.usage ?? null
 
-            if (reported !== null && reported !== undefined && usage === null) {
-              const line = skippedNote(String(reported.model))
+            if (reported?.unusable === true) {
+              const line = unusableNote()
 
               if (line !== null) {
                 $.ui.log(line)
               }
             }
 
-            const reportedOutput = reported?.output_tokens
+            const reportedOutput = chunk.usage?.output_tokens
             const outputTokens = typeof reportedOutput === 'number'
               && Number.isFinite(reportedOutput)
               && reportedOutput >= 0
@@ -904,23 +939,29 @@ export const register: Register = on => {
 
               // The costs follow the tokens at each model's rates, so a reprice
               // (a saved rate, a restore) can never leave them behind.
-              await updateCurrent(row => priceWith({
-                ...row,
-                ttftMs: ttftMs ?? row.ttftMs,
-                tps,
-                isStreaming: false,
-                usage: usage === null ? row.usage : addUsage(row.usage, usage),
-                turnUsage: usage === null ? row.turnUsage : addUsage(row.turnUsage, usage),
-                model: usage === null ? row.model : usage.model,
-              }, active))
+              await updateCurrent(row => {
+                const nextRow = {
+                  ...row,
+                  ttftMs: ttftMs ?? row.ttftMs,
+                  tps,
+                  isStreaming: false,
+                  usage: usage === null ? row.usage : addUsage(row.usage, usage),
+                  turnUsage: usage === null ? row.turnUsage : addUsage(row.turnUsage, usage),
+                  model: reported?.model ?? row.model,
+                }
+                // A rate saved while the response settled changes the table:
+                // use the one in force now, or the older table would win.
+                const currentActive = pricingState.active
+
+                return currentActive !== null && hasRates(currentActive)
+                  ? priceWith(nextRow, currentActive)
+                  : nextRow
+              })
               quietly(persistReading($))
             } else {
               // The engine's ledger, scaled when the file names a multiplier.
               const engineUsd = await ledgerUsd($)
-              const multiplier = active !== null ? active.multiplier : 1
-              const sessionCost = engineUsd !== null ? engineUsd * multiplier : null
               const delta = turnDelta(engineUsd, turnStartUsd)
-              const turnCost = delta !== null ? delta * multiplier : null
 
               await updateCurrent(row => {
                 const nextRow = {
@@ -930,7 +971,7 @@ export const register: Register = on => {
                   isStreaming: false,
                   usage: usage === null ? row.usage : addUsage(row.usage, usage),
                   turnUsage: usage === null ? row.turnUsage : addUsage(row.turnUsage, usage),
-                  model: usage === null ? row.model : usage.model,
+                  model: reported?.model ?? row.model,
                 }
                 // Re-check active rates in case the user saved menu rates while
                 // $.session.usage() was awaiting.
@@ -940,12 +981,16 @@ export const register: Register = on => {
                   return priceWith(nextRow, currentActive)
                 }
 
+                const multiplier = currentActive !== null ? currentActive.multiplier : 1
+
                 return {
                   ...nextRow,
                   // Never preserve a custom-priced figure as if it were a ledger
                   // amount: under ¥ the renderer would convert it a second time.
-                  sessionCost: sessionCost ?? (row.pricedBy === 'ledger' ? row.sessionCost : null),
-                  turnCost,
+                  sessionCost: engineUsd !== null
+                    ? engineUsd * multiplier
+                    : (row.pricedBy === 'ledger' ? row.sessionCost : null),
+                  turnCost: delta !== null ? delta * multiplier : null,
                   // A multiplier alone still scales the engine's ledger, which is
                   // dollars: the renderer converts it like any ledger figure.
                   pricedBy: 'ledger' as const,
@@ -1000,10 +1045,11 @@ export const register: Register = on => {
       // A subagent's own requests are not watched as steps here, so its summed
       // usage is added whole; the main loop's steps already counted themselves.
       if (e.agentId !== undefined) {
-        const usage = usable(e.usage) ? e.usage : undefined
+        const reported = reportedUsage(e.usage)
+        const usage = reported?.usage
 
-        if (e.usage !== undefined && e.usage !== null && usage === undefined) {
-          const line = skippedNote(String(e.usage.model))
+        if (reported?.unusable === true) {
+          const line = unusableNote()
 
           if (line !== null) {
             $.ui.log(line)
@@ -1011,31 +1057,30 @@ export const register: Register = on => {
         }
 
         if (usage !== undefined) {
-          if (active !== null && hasRates(active)) {
-            if (ratesFor(active, usage.model) === null) {
-              const line = unpricedNote(usage.model)
+          if (active !== null && hasRates(active) && ratesFor(active, usage.model) === null) {
+            const line = unpricedNote(usage.model)
 
-              if (line !== null) {
-                $.ui.log(line)
-              }
+            if (line !== null) {
+              $.ui.log(line)
             }
-
-            await updateCurrent(row => priceWith({
-              ...row,
-              usage: addUsage(row.usage, usage),
-              turnUsage: addUsage(row.turnUsage, usage),
-            }, active))
-            quietly(persistReading($))
-          } else {
-            // The turn is on the ledger now, but its subagent tokens still
-            // belong to the turn if menu rates price it before it ends.
-            await updateCurrent(row => ({
-              ...row,
-              usage: addUsage(row.usage, usage),
-              turnUsage: addUsage(row.turnUsage, usage),
-            }))
-            quietly(persistReading($))
           }
+
+          // The turn is on the ledger now, but its subagent tokens still
+          // belong to the turn if menu rates price it before it ends. Re-read
+          // the table when the update lands, so a rate saved meanwhile wins.
+          await updateCurrent(row => {
+            const nextRow = {
+              ...row,
+              usage: addUsage(row.usage, usage),
+              turnUsage: addUsage(row.turnUsage, usage),
+            }
+            const currentActive = pricingState.active
+
+            return currentActive !== null && hasRates(currentActive)
+              ? priceWith(nextRow, currentActive)
+              : nextRow
+          })
+          quietly(persistReading($))
         }
 
         return result
@@ -1051,10 +1096,7 @@ export const register: Register = on => {
       }
 
       const engineUsd = await ledgerUsd($)
-      const multiplier = active !== null ? active.multiplier : 1
-      const sessionCost = engineUsd !== null ? engineUsd * multiplier : null
       const delta = turnDelta(engineUsd, turnStartUsd)
-      const turnCost = delta !== null ? delta * multiplier : null
 
       await updateCurrent(row => {
         const currentActive = pricingState.active
@@ -1063,10 +1105,14 @@ export const register: Register = on => {
           return row.isStreaming ? { ...row, isStreaming: false } : row
         }
 
+        const multiplier = currentActive !== null ? currentActive.multiplier : 1
+
         return {
           ...row,
-          sessionCost: sessionCost ?? (row.pricedBy === 'ledger' ? row.sessionCost : null),
-          turnCost,
+          sessionCost: engineUsd !== null
+            ? engineUsd * multiplier
+            : (row.pricedBy === 'ledger' ? row.sessionCost : null),
+          turnCost: delta !== null ? delta * multiplier : null,
           isStreaming: false,
           // Even scaled by a multiplier, the ledger's figures are dollars.
           pricedBy: 'ledger' as const,

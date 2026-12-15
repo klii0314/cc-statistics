@@ -845,6 +845,66 @@ test('a burst does not spike the live estimate', async ($, on) => {
   expect(await shown($, /384 token\/s/)).toBe('384 token/s')
 })
 
+test('a slow ledger read does not hold the stop chunk', async ($, on) => {
+  const clock = mock.clock(on)
+  memoryStore(on)
+  let hold = false
+  let reached: () => void = () => undefined
+  let release: () => void = () => undefined
+  const waiting = new Promise<void>(resolve => {
+    reached = resolve
+  })
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+
+  on('session.cwd', () => ({ value: '/proj' }))
+  on('session.messages', () => ({ value: [{ role: 'user', text: 'hello', toolUses: [] }] }))
+  on('session.usage', async () => {
+    if (hold) {
+      reached()
+      await gate
+    }
+
+    return { value: { ...USAGE, cost: { usd: 0.5 } } }
+  })
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_$, e) {
+    await clock.advance(500)
+    yield { kind: 'text', index: 0, text: 'ok' }
+    await clock.advance(1000)
+    yield { kind: 'stop', stopReason: 'end_turn', usage: counts(e.model, 100, 500) }
+
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  hold = true
+
+  const stream = $.turn.step({ turnId: 't1', index: 0, model: 'claude-sonnet-5-5', messageCount: 1 })
+  await stream.next()
+  const stop = stream.next()
+  const delivered = await Promise.race([
+    stop,
+    waiting.then(() => macrotask()).then(() => null),
+  ])
+
+  // The stop chunk reaches the consumer while the ledger read is still held.
+  const chunk = delivered !== null && !delivered.done ? delivered.value : null
+  expect(chunk !== null && 'kind' in chunk ? chunk.kind : null).toBe('stop')
+  release()
+  await stream.next()
+  await clock.settle()
+
+  expect(await shown($, /500 token\/s/)).toBe('500 token/s')
+  expect(await shown($, /\$0\.50/)).toBe('$0.50')
+})
+
 test('pricing.json dollar rates are converted under ¥', async ($, on) => {
   const { clock } = world(on, {
     entries: { rates: null, currency: 'cny', exchangeRate: 7.2 },
@@ -1389,7 +1449,7 @@ function gatedWorld(on: On, resumed: boolean) {
   const clock = mock.clock(on)
   const map = new Map<string, unknown>([['rates', RATES]])
   const deletes: string[] = []
-  let shouldHold: (key: string, op: 'get' | 'set') => boolean = () => false
+  let shouldHold: (key: string, op: 'get' | 'set' | 'delete') => boolean = () => false
   let release: () => void = () => undefined
   let reached: () => void = () => undefined
   const waiting = new Promise<void>(resolve => {
@@ -1417,7 +1477,11 @@ function gatedWorld(on: On, resumed: boolean) {
 
     return { value: undefined }
   })
-  on('store.delete', (_$, e) => {
+  on('store.delete', async (_$, e) => {
+    if (shouldHold(e.key, 'delete')) {
+      await hold()
+    }
+
     map.delete(e.key)
     deletes.push(e.key)
 
@@ -1450,7 +1514,7 @@ function gatedWorld(on: On, resumed: boolean) {
     put: (key: string, value: unknown) => {
       map.set(key, value)
     },
-    holdWhen: (test: (key: string, op: 'get' | 'set') => boolean) => {
+    holdWhen: (test: (key: string, op: 'get' | 'set' | 'delete') => boolean) => {
       shouldHold = test
     },
     waiting,
@@ -1560,6 +1624,90 @@ test('a slot claim still in flight when /clear lands does not recreate the entry
   // The claim landed before the delete, so /clear is the last word.
   expect(store.get(base)).toBeUndefined()
   expect(store.deletes).toContain(base)
+})
+
+test('a store that never answers does not hold session.start', async ($, on) => {
+  const store = gatedWorld(on, true)
+  let held = false
+
+  await clear($)
+  store.holdWhen((key, op) => {
+    if (!held && op === 'get' && key === 'settings:fields') {
+      held = true
+
+      return true
+    }
+
+    return false
+  })
+  const starting = start($)
+  await store.waiting
+
+  // The store stays held; the start still finishes once its wait expires.
+  await store.clock.advance(2000)
+  await macrotask()
+  await store.clock.settle()
+  await starting
+  await store.clock.settle()
+
+  expect(await shown($, /^—$/)).toBe('—')
+  store.release()
+  await store.clock.settle()
+})
+
+test('/clear does not hang on a store that never answers', async ($, on) => {
+  const base = `reading:${hashText('/proj\nhello')}`
+  const key = sessionKey(base)
+  const store = gatedWorld(on, false)
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await store.clock.settle()
+
+  store.holdWhen((candidate, op) => op === 'delete' && candidate === key)
+  const clearing = clear($)
+  await store.waiting
+
+  // The delete never answers; /clear still finishes and clears the row.
+  await store.clock.advance(2000)
+  await macrotask()
+  await store.clock.settle()
+  await clearing
+  await store.clock.settle()
+
+  expect(await shown($, /^—$/)).toBe('—')
+  store.release()
+  await store.clock.settle()
+})
+
+test('a slot claim that lands after /clear timed out is removed', async ($, on) => {
+  const base = `reading:${hashText('/proj\nhello')}`
+  const store = gatedWorld(on, true)
+  let sets = 0
+
+  await clear($)
+  store.put(base, { usage: { 'claude-sonnet-5-5': MILLION }, model: 'claude-sonnet-5-5', savedAt: 0 })
+
+  store.holdWhen((key, op) => op === 'set' && key.startsWith('reading:') && ++sets === 1)
+  const starting = start($)
+  await store.waiting
+
+  const clearing = clear($)
+  await macrotask()
+  await store.clock.advance(2000)
+  await macrotask()
+  await store.clock.settle()
+  await clearing
+
+  // The claim only lands after /clear gave up waiting; it removes itself.
+  store.release()
+  await store.clock.settle()
+  await starting
+  await store.clock.settle()
+
+  expect(store.get(base)).toBeUndefined()
 })
 
 test('typing a draft for another model does not inherit the previous model\'s draft', async ($, on) => {

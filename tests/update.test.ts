@@ -261,6 +261,30 @@ test('a timed-out check cannot redirect the next update to a different scope', a
   await second.ui.unmount()
 })
 
+test('clearing the chat keeps the offered update', async ($, on) => {
+  const { clock } = world(on, {
+    list: () => JSON.stringify([{ id: ID, version: '0.11.0', folderVersion: '0.12.0', scope: 'user' }]),
+  })
+
+  await clock.advance(200 * DAY)
+  await start($, clock)
+
+  const before = await drawn($)
+
+  expect(before.label).toBe('update 0.12.0')
+  await before.ui.unmount()
+
+  await $.session.end({ reason: 'clear', sessionId: 's', resume: { id: 's' } })
+  await settle(clock)
+
+  // The offered update belongs to the plugin, not to the chat that ended;
+  // it must not vanish until the next throttled check.
+  const after = await drawn($)
+
+  expect(after.label).toBe('update 0.12.0')
+  await after.ui.unmount()
+})
+
 test('a version that cannot be read is not an update', async ($, on) => {
   const { clock, fetched } = world(on, {
     list: () => JSON.stringify([{ id: ID, version: '0.11.0', folderVersion: 'dev' }]),

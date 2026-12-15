@@ -35,6 +35,61 @@ let ending = false
 // the older snapshot could arrive last and replace the newer total.
 let persistQueue: Promise<void> = Promise.resolve()
 
+// A store call that never answers must not hold /clear forever. It still may
+// land later; a write that lands after its conversation was cleared removes
+// itself (see dropLateWrite).
+const STORE_WAIT_MS = 1500
+
+/** Waits at most `ms` for `work`; true when it settled, false on timeout. */
+function atMost($: EngineInterface, work: Promise<unknown>, ms: number): Promise<boolean> {
+  void work.catch(() => undefined)
+
+  return new Promise(resolve => {
+    let settled = false
+    let timer: { cancel?: () => void } | undefined
+    const finish = (done: boolean) => {
+      if (settled) {
+        return
+      }
+
+      settled = true
+      timer?.cancel?.()
+      resolve(done)
+    }
+
+    timer = $.clock.after(ms, () => finish(false)) as unknown as { cancel?: () => void }
+    work.then(() => finish(true), () => finish(true))
+  })
+}
+
+// A write that was already on its way when its conversation ended must not
+// recreate the entry after /clear landed and deleted it. Only the write that
+// still carries the timestamps and identity it made is removed.
+async function dropLateWrite(
+  $: EngineInterface,
+  key: string,
+  savedAt: number,
+  identity: string | undefined,
+): Promise<void> {
+  try {
+    const current: unknown = await $.store.get(key)
+
+    if (current === null || typeof current !== 'object') {
+      return
+    }
+
+    const record = current as Record<string, unknown>
+
+    if (record.savedAt !== savedAt || (identity !== undefined && record.identity !== identity)) {
+      return
+    }
+
+    await $.store.delete(key)
+  } catch {
+    // A cleanup that cannot run leaves the store as it is.
+  }
+}
+
 // Older versions used the bare hash and numbered slots 2 through 32.
 const LEGACY_SLOTS = 32
 
@@ -219,6 +274,10 @@ async function claimSlot(
 
       const record = saved !== null && typeof saved === 'object' ? saved : {}
       await $.store.set(key, { ...record, ...owner, savedAt })
+
+      if (epoch !== at) {
+        await dropLateWrite($, key, savedAt, owner.identity)
+      }
     } catch {
       // Retry on the next write.
     }
@@ -342,6 +401,7 @@ export function persistEntry(
       }
 
       const savedAt = await $.clock.now()
+      const owner = storeOwner
 
       if (epoch !== at) {
         return
@@ -352,8 +412,12 @@ export function persistEntry(
         savedAt,
         // The owner the slot was claimed with, so the next load can tell this
         // conversation from a colliding one.
-        ...(storeOwner ?? {}),
+        ...(owner ?? {}),
       })
+
+      if (epoch !== at) {
+        await dropLateWrite($, key, savedAt, owner?.identity)
+      }
     } catch {
       // A refused write costs the next restart, never the row on screen.
     }
@@ -399,7 +463,13 @@ export async function endConversation(
     ending = true
 
     try {
-      await persistQueue
+      // A store that never answers must not hold /clear forever. Once the
+      // wait is abandoned the epoch still moves on, and a write that was hung
+      // finishes by noticing the epoch change and removing what it wrote.
+      if (!(await atMost($, persistQueue, STORE_WAIT_MS))) {
+        persistQueue = Promise.resolve()
+      }
+
       epoch += 1
 
       // Delete both the pre-clear key and any slot an in-flight write claimed
@@ -416,7 +486,7 @@ export async function endConversation(
 
       for (const target of targets) {
         try {
-          await $.store.delete(target)
+          await atMost($, $.store.delete(target), STORE_WAIT_MS)
         } catch {
           // Nothing stored, or a store that refuses: the row still clears.
         }

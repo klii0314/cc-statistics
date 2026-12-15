@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.13.9 — 2026-12-15
+
+- Stream chunks are forwarded before ledger and band bookkeeping, so a slow
+  ledger read or state write no longer delays the reply.
+- `/clear` and resume keep the offered plugin update instead of hiding it
+  until the next throttled check; a failed update check retries after a minute,
+  and the CLI process times out before the outer check wait.
+- Session startup, turns and `/clear` bound their store, filesystem and ledger
+  waits; a write that lands after `/clear` timed out removes itself.
+- `turn.complete` has regression coverage for ledger costs and subagent usage,
+  including per-model repricing and persistence.
+- Narrow menus respect `maxRows` by dropping the by-model section when there is
+  no room for its label and rows.
+- Display width counts plain symbols such as `✓` as one cell while keeping
+  emoji and wide glyphs at two.
+- Repricing with custom rates applies even when no usage is counted yet, and
+  malformed chunk text or tool input cannot interrupt band bookkeeping.
+
 ## 0.13.8 — 2026-12-15
 
 - Shared settings are saved per setting, so two sessions changing different

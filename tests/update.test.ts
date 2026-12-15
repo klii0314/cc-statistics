@@ -285,6 +285,38 @@ test('clearing the chat keeps the offered update', async ($, on) => {
   await after.ui.unmount()
 })
 
+test('a failed update check retries after a minute', async ($, on) => {
+  let calls = 0
+  const { clock } = world(on, {
+    list: () => {
+      calls += 1
+
+      if (calls === 1) {
+        throw new Error('offline')
+      }
+
+      return JSON.stringify([{ id: ID, version: '0.11.0', folderVersion: '0.12.0', scope: 'user' }])
+    },
+  })
+
+  await clock.advance(240 * DAY)
+  await start($, clock)
+
+  const first = await drawn($)
+
+  expect(first.label).toBeUndefined()
+  await first.ui.unmount()
+
+  await clock.advance(2 * 60_000)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await settle(clock)
+
+  const second = await drawn($)
+
+  expect(second.label).toBe('update 0.12.0')
+  await second.ui.unmount()
+})
+
 test('a version that cannot be read is not an update', async ($, on) => {
   const { clock, fetched } = world(on, {
     list: () => JSON.stringify([{ id: ID, version: '0.11.0', folderVersion: 'dev' }]),

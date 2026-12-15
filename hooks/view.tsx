@@ -74,6 +74,22 @@ function renderMenu({ ui, row, effective, bodyColumns, maxRows, actions }: BandP
 
   const nameRoom = Math.max(8, Math.min(NAME_ROOM, bodyColumns - MENU_ROW_COLUMNS))
   const model = row.model === null ? '—' : fitText(row.model, nameRoom)
+  // Below this width the menu stacks its controls rather than squeezing a
+  // row that no longer fits.
+  const narrow = bodyColumns < 68
+
+  // Rows outside the by-model section: the toggles, currency row and rate
+  // fields. Wide packs its toggles on one row and its rates on two; narrow
+  // stacks them.
+  const fixedRows = narrow ? 8 : 4
+  const sectionBudget = maxRows - fixedRows
+  // The section needs its label plus at least one model line. When the
+  // surface has no room for that, leave the section out rather than drawing
+  // past the rows the engine gave the band.
+  const showByModel = sectionBudget >= 2
+  const modelCap = showByModel
+    ? Math.max(1, Math.min(BY_MODEL_ROWS, sectionBudget - 2))
+    : 0
 
   // What each model has moved and, when the plugin prices the responses,
   // what it cost. Sorted by tokens so the busiest models read first.
@@ -88,18 +104,21 @@ function renderMenu({ ui, row, effective, bodyColumns, maxRows, actions }: BandP
       return { name, tokens: totals.input + totals.output, cost }
     })
     .sort((a, b) => b.tokens - a.tokens)
-  // The menu has five fixed rows besides the model list. Keep the list inside
-  // what the surface gives the band, and always keep the model whose rates are
-  // being edited visible by replacing the last busy row rather than growing.
-  const modelCap = Math.max(2, Math.min(BY_MODEL_ROWS, maxRows - 6))
+  // Always keep the model whose rates are being edited visible by replacing
+  // the last busy row rather than growing.
   const top = byModel.slice(0, modelCap)
-  const selected = row.model === null || top.some(entry => entry.name === row.model)
+  const selected = !showByModel || row.model === null || top.some(entry => entry.name === row.model)
     ? undefined
     : byModel.find(entry => entry.name === row.model)
-  const modelsShown = selected === undefined
-    ? top
-    : [...top.slice(0, Math.max(0, modelCap - 1)), selected]
+  const modelsShown = !showByModel
+    ? []
+    : selected === undefined
+      ? top
+      : [...top.slice(0, Math.max(0, modelCap - 1)), selected]
   const modelsHidden = byModel.length - modelsShown.length
+  // Reserve one row for `… N more` only when the section has room for it;
+  // the visible model rows matter more than the count.
+  const showHidden = modelsHidden > 0 && sectionBudget >= modelsShown.length + 2
 
   const symbol = row.currency === 'cny' ? '¥' : '$'
   // One name column and one token column keep the numbers lined up, even
@@ -115,9 +134,6 @@ function renderMenu({ ui, row, effective, bodyColumns, maxRows, actions }: BandP
     Math.max(8, ...modelsShown.map(entry => displayWidth(entry.name))),
     Math.max(8, bodyColumns - 2 - widestTail),
   ))
-  // Below this width the menu stacks its controls rather than squeezing a
-  // row that no longer fits.
-  const narrow = bodyColumns < 68
 
   const currencies = [
     <Button
@@ -207,24 +223,28 @@ function renderMenu({ ui, row, effective, bodyColumns, maxRows, actions }: BandP
             <Button key="reset-rates" label="reset rates" onPress={actions.resetRates} />
           </Box>
         )}
-      <Box flexDirection="column" paddingX={1}>
-        <Text dimColor>by model</Text>
-        {byModel.length === 0
-          ? <Text dimColor>—</Text>
-          : modelsShown.map((entry, index) => {
-            const name = fitText(entry.name, nameColumn)
-            const padded = `${name}${' '.repeat(Math.max(0, nameColumn - displayWidth(name)))}`
+      {showByModel
+        ? (
+          <Box flexDirection="column" paddingX={1}>
+            <Text dimColor>by model</Text>
+            {byModel.length === 0
+              ? <Text dimColor>—</Text>
+              : modelsShown.map((entry, index) => {
+                const name = fitText(entry.name, nameColumn)
+                const padded = `${name}${' '.repeat(Math.max(0, nameColumn - displayWidth(name)))}`
 
-            return (
-              <Text key={`m-${entry.name}`} dimColor>
-                {`${padded}${tails[index] ?? ''}`}
-              </Text>
-            )
-          })}
-        {modelsHidden > 0
-          ? <Text dimColor>{`… ${modelsHidden} more`}</Text>
-          : null}
-      </Box>
+                return (
+                  <Text key={`m-${entry.name}`} dimColor>
+                    {`${padded}${tails[index] ?? ''}`}
+                  </Text>
+                )
+              })}
+            {showHidden
+              ? <Text dimColor>{`… ${modelsHidden} more`}</Text>
+              : null}
+          </Box>
+        )
+        : null}
       {narrow
         ? [
           rateRow(['input'], 'rate-line-input'),

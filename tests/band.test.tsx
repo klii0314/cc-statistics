@@ -180,6 +180,32 @@ test('a narrow menu stacks its controls and keeps every field reachable', async 
   await ui.unmount()
 })
 
+test('a narrow menu drops the by-model section when rows are tight', async ($, on) => {
+  on('state.get', () => ({
+    value: {
+      value: { shape: READING_SHAPE, value: { ...READING, isMenuOpen: true } },
+      version: 1,
+    },
+  }))
+
+  const tight = await $.ui.mount({
+    ...BAND,
+    surface: 'desktop',
+    props: { ...BAND.props, bodyColumns: 40, maxRows: 8 },
+  })
+
+  expect(await tight.find({ type: 'Text', text: /^by model$/ })).toBeUndefined()
+  await tight.unmount()
+
+  const roomy = await $.ui.mount({
+    ...BAND,
+    surface: 'desktop',
+    props: { ...BAND.props, bodyColumns: 40, maxRows: 12 },
+  })
+  expect(await roomy.find({ type: 'Text', text: /^by model$/ })).toBeDefined()
+  await roomy.unmount()
+})
+
 test('the update button counts toward the width the wide row needs', async ($, on) => {
   on('state.get', () => ({
     value: { value: { shape: READING_SHAPE, value: READING }, version: 1 },

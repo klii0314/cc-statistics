@@ -104,9 +104,10 @@ export function percent(part: number, whole: number): string {
 }
 
 // A terminal cell's approximate width: CJK and emoji take two, a combining
-// mark or joiner none, everything else one.
-const WIDE = /[☀-➿⺀-鿿豈-﫿぀-ヿ가-힯＀-￯]|[\u{1F000}-\u{1FAFF}]/u
-const ZERO = /[\u0300-\u036f\u200b-\u200f\ufe00-\ufe0f]/u
+// mark or joiner none, everything else one. `☰` is kept wide to match the
+// menu pill it renders as; plain symbols such as `✓` are one cell.
+const WIDE = /[☰⺀-鿿豈-﫿぀-ヿ가-힯＀-￯]|\p{Emoji_Presentation}|[\u{1F000}-\u{1FAFF}]/u
+const ZERO = /[\u0300-\u036f\u200b-\u200f\ufe00-\ufe0f]|\p{Mn}/u
 
 function charWidth(ch: string): number {
   if (ZERO.test(ch)) {

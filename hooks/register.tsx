@@ -376,9 +376,9 @@ async function refreshPricing($: EngineInterface, state: PricingState): Promise<
   const active = state.active
 
   if (active !== null && hasRates(active)) {
-    if (Object.keys(row.usage).length > 0) {
-      await update($, reading, current => priceWith(current, active))
-    }
+    // Even with no tokens counted yet, switch the row to custom pricing so a
+    // stale ledger figure cannot survive under the chosen symbol.
+    await update($, reading, current => priceWith(current, active))
 
     return
   }
@@ -923,9 +923,13 @@ export const register: Register = on => {
             || chunk.kind === 'input'
 
           if (chunk.kind === 'text' || chunk.kind === 'thinking') {
-            estimated += estimateTokens(chunk.text)
+            if (typeof chunk.text === 'string') {
+              estimated += estimateTokens(chunk.text)
+            }
           } else if (chunk.kind === 'input') {
-            estimated += estimateTokens(chunk.json)
+            if (typeof chunk.json === 'string') {
+              estimated += estimateTokens(chunk.json)
+            }
           }
 
           if (isOutput) {

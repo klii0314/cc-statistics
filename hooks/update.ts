@@ -9,8 +9,11 @@ import { isNewer, pluginJsonUrl, repoOf } from './versions'
 // waiting to be taken. The check runs behind a draw, throttled, and never per
 // piece of the stream.
 const CHECK_EVERY_MS = 15 * 60_000
+// A check that failed or timed out is retried sooner, without spawning on
+// every turn.
+const CHECK_RETRY_MS = 60_000
 const CHECK_TIMEOUT_MS = 20_000
-let lastCheckAt: number | null = null
+let nextCheckAt: number | null = null
 let isChecking = false
 
 // A check that never answers (a fetch or a CLI call stuck) must not leave
@@ -147,7 +150,9 @@ type Offer = { version: string; target: UpdateTarget }
 async function newerVersion($: EngineInterface): Promise<Offer | null | undefined> {
   const result = await $.process.run(
     ['claude', 'plugin', 'list', '--json'],
-    { timeoutMs: 30_000 },
+    // End the CLI before the outer race gives up, so a timed-out check does
+    // not leave a second `plugin list` process running.
+    { timeoutMs: CHECK_TIMEOUT_MS - 1000 },
   )
 
   if (result.exitCode !== 0) {
@@ -196,7 +201,7 @@ export function updateTarget(): UpdateTarget | null {
 
 // After an update, the next ask should not wait out the throttle.
 export function resetUpdateCheck(): void {
-  lastCheckAt = null
+  nextCheckAt = null
 }
 
 /**
@@ -207,12 +212,11 @@ export function resetUpdateCheck(): void {
 export async function checkForUpdate($: EngineInterface): Promise<string | null | undefined> {
   const now = await $.clock.now()
 
-  if (isChecking || (lastCheckAt !== null && now - lastCheckAt < CHECK_EVERY_MS)) {
+  if (isChecking || (nextCheckAt !== null && now < nextCheckAt)) {
     return undefined
   }
 
   isChecking = true
-  lastCheckAt = now
 
   try {
     // Publish the target only with the result that won the race. The CLI
@@ -220,14 +224,19 @@ export async function checkForUpdate($: EngineInterface): Promise<string | null 
     const offer = await within($, newerVersion($), CHECK_TIMEOUT_MS)
 
     if (offer === undefined) {
+      nextCheckAt = now + CHECK_RETRY_MS
+
       return undefined
     }
 
+    nextCheckAt = now + CHECK_EVERY_MS
     updateTargetValue = offer?.target ?? null
 
     return offer?.version ?? null
   } catch {
     // A check that cannot run leaves the last answer.
+    nextCheckAt = now + CHECK_RETRY_MS
+
     return undefined
   } finally {
     isChecking = false

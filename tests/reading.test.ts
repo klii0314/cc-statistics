@@ -77,6 +77,11 @@ test('a display width counts CJK and emoji as two cells', () => {
   expect(displayWidth('abc')).toBe(3)
   expect(displayWidth('你好')).toBe(4)
   expect(displayWidth('a你')).toBe(3)
+  expect(displayWidth('☰')).toBe(2)
+  expect(displayWidth('✅')).toBe(2)
+  // A plain check mark is one cell, unlike a wide symbol or emoji.
+  expect(displayWidth('✓')).toBe(1)
+  expect(displayWidth('é')).toBe(1)
 })
 
 test('a long name is cut to its display budget, never inside a character', () => {

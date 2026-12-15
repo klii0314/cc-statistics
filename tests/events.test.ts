@@ -77,7 +77,7 @@ type WorldOptions = {
   entries?: Record<string, unknown>
   outputTokens?: number
   /** What the engine's ledger reports, in US dollars. */
-  usd?: number
+  usd?: number | (() => number)
   failLedger?: boolean
   /** Have the model's own stream throw instead of answering. */
   failStream?: boolean
@@ -118,7 +118,9 @@ function world(on: On, options: WorldOptions = {}) {
       throw new Error('ledger unavailable')
     }
 
-    return { value: { ...USAGE, cost: { usd: options.usd ?? 0 } } }
+    const usd = typeof options.usd === 'function' ? options.usd() : (options.usd ?? 0)
+
+    return { value: { ...USAGE, cost: { usd } } }
   })
   on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('ui.toast', (_$, e) => {
@@ -136,6 +138,7 @@ function world(on: On, options: WorldOptions = {}) {
     return { sessionId: e.sessionId }
   })
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
   on('turn.step', async function* (_$, e) {
     if (options.failStream === true) {
       await clock.advance(100)
@@ -903,6 +906,65 @@ test('a slow ledger read does not hold the stop chunk', async ($, on) => {
 
   expect(await shown($, /500 token\/s/)).toBe('500 token/s')
   expect(await shown($, /\$0\.50/)).toBe('$0.50')
+})
+
+test('turn.complete refreshes the ledger costs and stops the waiting row', async ($, on) => {
+  let usd = 0.5
+  const { clock } = world(on, { usd: () => usd, entries: { rates: null } })
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+
+  usd = 0.8
+  await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 100, isAborted: false, reason: 'answer' })
+  await clock.settle()
+
+  expect(await shown($, /\$0\.80/)).toBe('$0.80')
+  expect(await shown($, /\$0\.30/)).toBe('$0.30')
+  expect(await shown($, /^…$/)).toBeUndefined()
+})
+
+test('a subagent completion adds its usage and prices it at its model rates', async ($, on) => {
+  const { clock, log } = world(on)
+
+  await clear($)
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, 't1', 0, 'claude-sonnet-5-5')
+  await clock.settle()
+
+  expect(await shown($, /\$3\.00/)).toBe('$3.00')
+
+  await $.turn.complete({
+    turnId: 't1',
+    answer: 'ok',
+    durationMs: 100,
+    isAborted: false,
+    reason: 'answer',
+    agentId: 'agent-1',
+    usage: {
+      model: 'claude-opus-5-5',
+      input_tokens: 1_000_000,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+    },
+  })
+  await clock.settle()
+
+  // 1M opus input at $5 plus the main loop's 1M sonnet input at $3.
+  expect(await shown($, /\$8\.00/)).toBe('$8.00')
+  expect(await shown($, /2\.00M/)).toBe('2.00M')
+
+  const base = `reading:${hashText('/proj\nhello')}`
+  expect(log.get(sessionKey(base))).toMatchObject({
+    usage: {
+      'claude-sonnet-5-5': { input_tokens: 1_000_000 },
+      'claude-opus-5-5': { input_tokens: 1_000_000 },
+    },
+    model: 'claude-sonnet-5-5',
+  })
 })
 
 test('pricing.json dollar rates are converted under ¥', async ($, on) => {

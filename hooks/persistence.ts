@@ -160,7 +160,7 @@ async function findSlot($: EngineInterface, claim: boolean): Promise<Slot | null
         return null
       }
 
-      if (saved === null) {
+      if (saved === null || saved === undefined) {
         continue
       }
 
@@ -224,7 +224,9 @@ async function claimSlot(
     }
   }
 
-  return epoch === at ? { key, owner, taken: saved !== null } : null
+  return epoch === at
+    ? { key, owner, taken: saved !== null && saved !== undefined }
+    : null
 }
 
 async function accumulatorKey($: EngineInterface): Promise<string | null> {
@@ -468,7 +470,8 @@ export async function pruneEntries($: EngineInterface): Promise<void> {
           ? (latest as Record<string, unknown>).savedAt
           : undefined
 
-        if (latest !== null && (typeof latestAt !== 'number' || now - latestAt > ENTRY_TTL_MS)) {
+        if (latest !== null && latest !== undefined
+          && (typeof latestAt !== 'number' || now - latestAt > ENTRY_TTL_MS)) {
           await $.store.delete(key)
         }
 

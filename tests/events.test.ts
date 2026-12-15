@@ -43,7 +43,8 @@ function memoryStore(on: On, entries: Record<string, unknown> = {}) {
   const sets: string[] = []
   const deletes: string[] = []
 
-  on('store.get', (_$, e) => ({ value: map.get(e.key) ?? null }))
+  // The real engine answers undefined, not null, for a key it has not stored.
+  on('store.get', (_$, e) => ({ value: map.get(e.key) }))
   on('store.set', (_$, e) => {
     map.set(e.key, e.value)
     sets.push(e.key)

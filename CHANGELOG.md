@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.8 — 2026-12-15
 
 - Shared settings are saved per setting, so two sessions changing different
   menu choices can no longer overwrite each other.
@@ -12,6 +12,10 @@
 - A missing or unusable model id is counted under `unknown` rather than
   dropped, and model ids are stripped of control, escape and bidi characters
   before they reach a row key, the band or the log.
+- A store lookup that answers `undefined` for a missing key (as the engine
+  does) is treated as absent rather than as a conflicting record, so
+  restarting Claude Desktop restores the saved token totals and keeps saving
+  new responses instead of showing dashes.
 
 ## 0.13.7 — 2026-12-14
 
